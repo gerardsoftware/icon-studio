@@ -1,0 +1,91 @@
+name: Check
+
+on:
+  workflow_call:
+    inputs:
+      publish-plan:
+        type: string
+        default: ''
+    outputs:
+      archive:
+        value: ${{ jobs.check.outputs.archive }}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check, Test & Build
+    runs-on: ubuntu-latest
+    outputs:
+      archive: ${{ steps.pack.outputs.pack-dir-artifact-id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: jdx/mise-action@v2
+
+      - name: Get pnpm store directory
+        id: pnpm-cache
+        shell: bash
+        run: echo "store=$(pnpm store path)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-cache.outputs.store }}
+          key: ${{ runner.os }}-pnpm-${{ hashFiles('**/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Format, lint, and typecheck
+        run: pnpm check
+
+      - name: Check changesets
+        run: pnpm exec changepress check
+
+      - name: Build
+        run: pnpm build
+
+      - name: Test
+        run: pnpm test
+
+      - name: Pack the CLI
+        if: inputs.publish-plan == ''
+        run: pnpm --dir apps/cli pack --pack-destination ../../dist
+
+      - uses: changesets/action/pack@v2
+        id: pack
+        if: inputs.publish-plan != ''
+        with:
+          publish-plan-artifact-id: ${{ inputs.publish-plan }}
+
+      - uses: actions/download-artifact@v8
+        if: inputs.publish-plan != ''
+        with:
+          artifact-ids: ${{ steps.pack.outputs.pack-dir-artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/release
+
+      - name: Test the archive selected by Changesets
+        if: inputs.publish-plan != ''
+        run: |
+          export VERSION="$(jq -r .version apps/cli/package.json)"
+          archive="$RUNNER_TEMP/release/packages/icon-studio-$VERSION.tgz"
+          jq -e '[.plan[][] | .name] == ["icon-studio"]' "$RUNNER_TEMP/release/publish-plan.json"
+          tar -xOf "$archive" package/package.json | jq -e '
+            .name == "icon-studio" and .version == env.VERSION and .private != true'
+          cd "$(mktemp -d)"
+          npm install --ignore-scripts --no-audit --no-fund "$archive"
+          test "$(node_modules/.bin/icon-studio --version)" = "$VERSION"
+          node_modules/.bin/icon-studio validate node_modules/icon-studio/examples/minimal/icon.json
+          node --input-type=module <<'JS'
+          import { defineIcon } from 'icon-studio';
+          const icon = defineIcon({ recipe: 'node_modules/icon-studio/examples/minimal/icon.json' });
+          await icon.build({ only: ['web'], dir: 'result' });
+          JS
+          test -s result/web/favicon.ico

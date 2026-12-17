@@ -19,17 +19,19 @@ pnpm dev validate examples/minimal/icon.json
 
 ## Workspace Commands
 
-| Command                   | Purpose                                                   |
-| ------------------------- | --------------------------------------------------------- |
-| `pnpm dev`                | Show help for the CLI running from source.                |
-| `pnpm dev build <recipe>` | Generate icons from a recipe.                             |
-| `pnpm dev:web`            | Start the web editor through Localtree.                   |
-| `pnpm build:icons`        | Rebuild the shared project icon, favicons, and PWA icons. |
-| `pnpm build`              | Build the workspace packages, editor, and offline worker. |
+| Command                   | Purpose                                                    |
+| ------------------------- | ---------------------------------------------------------- |
+| `pnpm dev`                | Show help for the CLI running from source.                 |
+| `pnpm dev build <recipe>` | Generate icons from a recipe.                              |
+| `pnpm dev:web`            | Start the web editor through Localtree.                    |
+| `pnpm build:icons`        | Rebuild the project icons, PWA manifest, and social cards. |
+| `pnpm build`              | Build the workspace packages, editor, and offline worker.  |
 
 ### Project Icons
 
-Edit the embedded artwork or `targets.pwa.manifest` in [assets/icon.json](assets/icon.json), then run `pnpm build:icons`. This generates [assets/icon.svg](assets/icon.svg) and [assets/logo.svg](assets/logo.svg) and refreshes the favicons, PWA icons, and web app manifest in [apps/web/public](apps/web/public). Vite serves that directory at the site root.
+Edit the embedded artwork or `targets.pwa.manifest` in [assets/icon.json](assets/icon.json). Run `pnpm build:icons` to regenerate the [app icon](assets/icon.svg), [T3 logo](assets/logo.svg), and [public web assets](apps/web/public).
+
+The [social card generator](apps/web/scripts/social-images.mjs) uses the 512 px app icon and Geist. Check `og.png` at 1200 × 630 and `twitter.png` at 1200 × 600 before committing.
 
 Keep the root `.icon-studio-cache.json` with the generated icons so fresh checkouts can rebuild them safely. Use `--out-dir dist/test-icons` for experiments.
 
@@ -130,21 +132,37 @@ pnpm exec changepress preview --offline
 pnpm exec changepress version --dry-run --offline
 ```
 
-To prepare a release, run `pnpm version-packages`. This updates package versions, changelogs, and the lockfile. Review the changes before committing. Publishing is a separate step.
+Commit the changeset with the feature or fix. When it reaches `main`, [Changesets](.github/workflows/publish.yml) opens or updates the release pull request. Changepress prepares the versions, changelogs, and lockfile in that pull request.
+
+Review the release pull request before merging. **Merging authorizes publication.** Changesets packs the release, tests the archive, and publishes `icon-studio` to npm. The core and web packages stay private.
+
+### Publisher Setup
+
+The release workflow uses the `gerardlabs` GitHub App. Grant the app access to the repository with write permissions for contents and pull requests. Make `RELEASE_APP_CLIENT_ID` and `RELEASE_APP_PRIVATE_KEY` available to GitHub Actions.
+
+Configure [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/) for `icon-studio` with these settings.
+
+| Setting              | Value                                  |
+| -------------------- | -------------------------------------- |
+| Provider             | GitHub Actions                         |
+| Owner and repository | `gerardsoftware/icon-studio`           |
+| Workflow             | `publish.yml`                          |
+| Environment          | `npm`, restricted to the `main` branch |
+| Permission           | Allow npm publish                      |
 
 ## Cloudflare Workers
 
-[Alchemy](alchemy.run.ts) builds the web editor and serves `apps/web/dist/client` as a single-page application. The production Worker is `icon-studio`. Other stages use generated names.
+[Deploy Studio](.github/workflows/deploy.yml) validates changesets, builds the workspace, runs tests, and packs the CLI. Pull requests run checks only.
 
-1. Run `pnpm exec alchemy profile edit` to connect your Cloudflare account.
-2. Run `pnpm exec alchemy plan --stage prod` to review the changes.
-3. Run `pnpm exec alchemy deploy --stage prod` to deploy the editor.
-4. Open the `home` URL from the deployment output.
+| Event                                           | Alchemy Stage | Destination                                                               |
+| ----------------------------------------------- | ------------- | ------------------------------------------------------------------------- |
+| Push to `main`                                  | `preview`     | Shared `icon-studio-preview` Worker on `workers.dev`                      |
+| Published GitHub release, excluding prereleases | `prod`        | [Icon Studio](https://icon-studio.gerardsoftware.com/) at the release tag |
 
-The stack stores deployment state in the account’s `alchemy` Worker. On first use, Alchemy may prompt to create that Worker. The editor keeps projects in the browser. Download a backup before switching origins.
+The [Alchemy stack](alchemy.run.ts) serves `apps/web/dist/client` as a single-page application. Only production binds the [public domain](apps/web/src/lib/site.ts). Both builds use that domain for canonical links and social cards.
 
-### GitHub Actions
+Provide `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` through GitHub Actions secrets. The Cloudflare account must have access to the domain and the `alchemy` state Worker.
 
-Set the repository secrets `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` before the first deployment. Use credentials for the account that owns the state Worker.
+To inspect a deployment locally, connect your account with `pnpm exec alchemy profile edit`. Run `pnpm exec alchemy plan --stage preview` or `pnpm exec alchemy plan --stage prod`. On first use, Alchemy may prompt to create the state Worker.
 
-[CI](.github/workflows/ci.yml) checks changesets, builds the workspace, runs tests, and packs the CLI. Pull requests stop there. Successful pushes to `main` deploy the web editor. You can also run the workflow manually on `main`.
+The editor keeps projects in the browser. Download a backup before switching between preview and production.
