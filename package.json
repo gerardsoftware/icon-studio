@@ -1,0 +1,36 @@
+{
+  "name": "icon-studio-workspace",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "prepare": "vp config --no-agent",
+    "dev": "node --conditions=@icon-studio/source apps/cli/src/bin.ts",
+    "dev:web": "pnpm exec localtree start",
+    "check": "vp check",
+    "lint": "vp lint",
+    "fmt": "vp fmt",
+    "test": "vp test",
+    "build:icons": "pnpm dev build assets/icon.json",
+    "build": "vp run --cache --filter \"!icon-studio-workspace\" build",
+    "version-packages": "changepress version && pnpm install --lockfile-only --ignore-scripts --no-frozen-lockfile"
+  },
+  "devDependencies": {
+    "@alchemy.run/cloudflare": "2.0.0-beta.88",
+    "@changesets/cli": "^3.2.0",
+    "@cloudflare/oxlint-config": "^0.2.0",
+    "@effect/platform-node": "4.2.1",
+    "@types/node": "^26.6.11",
+    "agentsrc": "^0.9.0",
+    "alchemy": "2.0.0-beta.88",
+    "changepress": "^0.2.0",
+    "effect": "4.2.1",
+    "localtree": "^0.2.0",
+    "portless": "^0.19.0",
+    "typescript": "^7.0.2",
+    "vite-plus": "^1.10.0"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "packageManager": "pnpm@12.26.0"
+}

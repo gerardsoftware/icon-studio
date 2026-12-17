@@ -1,0 +1,23 @@
+import { providers, state, Website } from '@alchemy.run/cloudflare';
+import { Stack, Stage } from 'alchemy';
+import { Effect } from 'effect';
+
+export default Stack(
+  'IconStudio',
+  {
+    providers: providers(),
+    state: state({ workerName: 'alchemy' }),
+  },
+  Effect.gen(function* () {
+    const stage = yield* Stage;
+    const site = yield* Website.StaticSite('Site', {
+      name: stage === 'prod' ? 'icon-studio' : undefined,
+      command: 'vp run --filter @icon-studio/web... build',
+      outdir: 'apps/web/dist/client',
+      assets: { notFoundHandling: 'single-page-application' },
+      dev: { command: 'vp run dev:web' },
+    });
+
+    return { home: site.url };
+  }),
+);

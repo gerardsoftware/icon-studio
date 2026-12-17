@@ -1,0 +1,17 @@
+packages:
+  - packages/*
+  - apps/*
+minimumReleaseAgeExclude:
+  - localtree@0.2.0
+  - agentsrc@0.9.0
+  - changepress@0.2.0
+overrides:
+  vite@*: npm:@voidzero-dev/vite-plus-core@8.4.2000
+permissions:
+  '@cloudflare/oxlint-config':
+    skills: false
+  '@parcel/watcher':
+    build: false
+    skills: false
+  workerd:
+    build: false

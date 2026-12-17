@@ -1,0 +1,62 @@
+{
+  "name": "icon-studio",
+  "version": "0.0.0",
+  "description": "Build application icons for web, PWA, Android, iOS, Windows, and macOS from one recipe.",
+  "homepage": "https://github.com/gerardsoftware/icon-studio#readme",
+  "bugs": "https://github.com/gerardsoftware/icon-studio/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gerardsoftware/icon-studio.git",
+    "directory": "apps/cli"
+  },
+  "bin": {
+    "icon": "./dist/bin.js",
+    "icon-studio": "./dist/bin.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "THIRD_PARTY_NOTICES.md",
+    "skills",
+    "docs",
+    "examples"
+  ],
+  "type": "module",
+  "imports": {
+    "#*": "./src/*.ts"
+  },
+  "exports": {
+    ".": {
+      "@icon-studio/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    },
+    "access": "public"
+  },
+  "scripts": {
+    "build": "vp pack",
+    "prepack": "node scripts/package-files.mjs",
+    "postpack": "node scripts/package-files.mjs --clean"
+  },
+  "dependencies": {
+    "@clack/prompts": "^1.9.0",
+    "crustjs": "^0.10.0",
+    "effect": "^4.2.1",
+    "fflate": "^0.8.4",
+    "sharp": "^0.35.6"
+  },
+  "devDependencies": {
+    "@icon-studio/core": "workspace:*"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "name": "icon-studio",
+  "services": {
+    "web": {
+      "path": "apps/web",
+      "ready": { "http": "/" }
+    }
+  }
+}

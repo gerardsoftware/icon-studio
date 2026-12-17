@@ -1,0 +1,23 @@
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+.vite-hooks/_
+.icon-studio-staging-*
+.icon-studio-cache.json
+# The workspace ships its generated icons with their ownership list.
+!/.icon-studio-cache.json
+
+# Local agent installs and lockfiles.
+.agents/skills/
+.claude/skills/
+.agents/agents.lock
+skills-lock.json
+
+# Deployment state and local credentials.
+.alchemy/
+.wrangler/
+.env*
+!.env.example
+
+/.changepress-release/

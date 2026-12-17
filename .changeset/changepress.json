@@ -1,0 +1,8 @@
+{
+  "$schema": "../node_modules/changepress/config.schema.json",
+  "outputs": [
+    {
+      "type": "changelog"
+    }
+  ]
+}

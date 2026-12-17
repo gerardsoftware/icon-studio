@@ -1,0 +1,19 @@
+{
+  "compiler": "@icon-studio/core",
+  "version": 1,
+  "files": [
+    "apps/web/public/apple-touch-icon.png",
+    "apps/web/public/favicon-16.png",
+    "apps/web/public/favicon-32.png",
+    "apps/web/public/favicon.ico",
+    "apps/web/public/favicon.svg",
+    "apps/web/public/head.html",
+    "apps/web/public/icon-192.png",
+    "apps/web/public/icon-512.png",
+    "apps/web/public/manifest.webmanifest",
+    "apps/web/public/maskable-192.png",
+    "apps/web/public/maskable-512.png",
+    "assets/icon.svg",
+    "assets/logo.svg"
+  ]
+}

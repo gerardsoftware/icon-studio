@@ -1,0 +1,13 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "outDir": "dist/.tsc"
+  },
+  "include": ["src", "tests", "package.json"],
+  "references": [
+    {
+      "path": "../../packages/core"
+    }
+  ]
+}

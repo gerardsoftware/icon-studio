@@ -1,0 +1,96 @@
+{
+  "$version": 1,
+  "name": "Glass Layers",
+  "assets": {
+    "plate": {
+      "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\">\n  <defs>\n    <linearGradient id=\"sky\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\">\n      <stop offset=\"0\" stop-color=\"#1ABC9C\"/>\n      <stop offset=\"1\" stop-color=\"#0B4F6C\"/>\n    </linearGradient>\n    <radialGradient id=\"glow\" cx=\"0.3\" cy=\"0.25\" r=\"0.6\">\n      <stop offset=\"0\" stop-color=\"#FFFFFF\" stop-opacity=\"0.35\"/>\n      <stop offset=\"1\" stop-color=\"#FFFFFF\" stop-opacity=\"0\"/>\n    </radialGradient>\n  </defs>\n  <rect width=\"1024\" height=\"1024\" fill=\"url(#sky)\"/>\n  <rect width=\"1024\" height=\"1024\" fill=\"url(#glow)\"/>\n</svg>\n"
+    },
+    "accent": {
+      "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\">\n  <circle cx=\"700\" cy=\"300\" r=\"120\" fill=\"#FFD166\"/>\n</svg>\n"
+    },
+    "symbol": {
+      "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\">\n  <path fill=\"#FFFFFF\" d=\"M512 176 C512 176 768 456 768 616 A256 256 0 0 1 256 616 C256 456 512 176 512 176 Z\"/>\n</svg>\n"
+    },
+    "favicon": {
+      "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\">\n  <defs>\n    <linearGradient id=\"plate\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\">\n      <stop offset=\"0\" stop-color=\"#1ABC9C\"/>\n      <stop offset=\"1\" stop-color=\"#0B4F6C\"/>\n    </linearGradient>\n  </defs>\n  <rect width=\"1024\" height=\"1024\" rx=\"224\" fill=\"url(#plate)\"/>\n  <path fill=\"#FFFFFF\" d=\"M512 176 C512 176 768 456 768 616 A256 256 0 0 1 256 616 C256 456 512 176 512 176 Z\"/>\n</svg>\n"
+    }
+  },
+  "background": {
+    "fill": {
+      "asset": "plate"
+    }
+  },
+  "layers": [
+    {
+      "id": "accent",
+      "name": "Accent",
+      "type": "image",
+      "asset": "accent",
+      "opacity": 90,
+      "effects": {
+        "glass": {
+          "specular": "inside",
+          "specularIntensity": 70,
+          "refraction": true,
+          "blur": 40,
+          "translucency": 55,
+          "shadow": 40
+        }
+      }
+    },
+    {
+      "id": "symbol",
+      "name": "Symbol",
+      "type": "image",
+      "asset": "symbol",
+      "effects": {
+        "glass": {
+          "specular": true,
+          "specularIntensity": 60,
+          "refraction": true,
+          "blur": 25,
+          "translucency": 30,
+          "shadow": 60
+        }
+      }
+    }
+  ],
+  "favicon": {
+    "asset": "favicon"
+  },
+  "variants": {
+    "simple": {
+      "name": "Simple",
+      "layers": {
+        "accent": {
+          "visible": false
+        }
+      }
+    },
+    "monochrome": {
+      "name": "Monochrome",
+      "type": "monochrome",
+      "layers": {
+        "accent": {
+          "visible": false
+        }
+      }
+    }
+  },
+  "foreground": "symbol",
+  "targets": {
+    "web": {},
+    "ios": {},
+    "macos": {},
+    "pwa": {
+      "padding": 6
+    },
+    "android": {
+      "variant": "simple",
+      "monochrome": "monochrome"
+    },
+    "windows": {
+      "shape": "square"
+    }
+  }
+}

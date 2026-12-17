@@ -1,0 +1,38 @@
+{
+  "name": "@icon-studio/core",
+  "version": "0.0.0",
+  "private": true,
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "imports": {
+    "#errors": "./src/errors.ts",
+    "#image-engine": "./src/image-engine.ts",
+    "#browser-rasterizer": "./src/browser-rasterizer.ts",
+    "#recipe/*": "./src/recipe/*.ts",
+    "#renderer/*": "./src/renderer/*.ts",
+    "#packaging/*": "./src/packaging/*.ts",
+    "#actions/*": "./src/actions/*.ts"
+  },
+  "exports": {
+    ".": {
+      "@icon-studio/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./browser": {
+      "@icon-studio/source": "./src/browser.ts",
+      "types": "./dist/browser.d.ts",
+      "default": "./dist/browser.js"
+    }
+  },
+  "scripts": {
+    "build": "vp pack"
+  },
+  "dependencies": {
+    "effect": "^4.2.1",
+    "fflate": "^0.8.4",
+    "sharp": "^0.35.6"
+  }
+}

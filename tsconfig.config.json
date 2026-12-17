@@ -1,0 +1,7 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "node_modules/.cache/tsconfig.config"
+  },
+  "include": ["alchemy.run.ts", "vite.config.ts", "packages/*/vite.config.ts", "apps/cli/vite.config.ts"]
+}
