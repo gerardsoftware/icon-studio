@@ -1,6 +1,7 @@
 name: Deploy Studio
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
   pull_request:
@@ -19,19 +20,29 @@ jobs:
     uses: ./.github/workflows/check.yml
 
   deploy:
-    name: Deploy ${{ github.event_name == 'release' && 'production' || 'preview' }} to Cloudflare
+    name: Deploy production to Cloudflare
     needs: check
     if: |
       github.repository == 'gerardsoftware/icon-studio' &&
-      (github.event_name == 'push' || (github.event_name == 'release' && !github.event.release.prerelease))
+      ((github.event_name == 'release' && !github.event.release.prerelease) ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-latest
     concurrency:
-      group: deploy-${{ github.event_name == 'release' && 'prod' || 'preview' }}
+      group: deploy-prod
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 0
+
+      - name: Verify the 0.1.0 recovery patch
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          test "$(git rev-parse refs/tags/icon-studio@0.1.0)" = 398dcdeff5f067592447a407148309d678bd85ce
+          git diff --exit-code refs/tags/icon-studio@0.1.0 HEAD -- . \
+            ':!apps/web/src/lib/site.ts' ':!alchemy.run.ts' ':!CONTRIBUTING.md' \
+            ':!.github/workflows/check.yml' ':!.github/workflows/deploy.yml'
 
       - uses: jdx/mise-action@v2
 
@@ -50,9 +61,23 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile --ignore-scripts
 
+      - name: Restore verified Vite+ build
+        uses: actions/cache/restore@v6
+        with:
+          path: node_modules/.vite/task-cache
+          key: ${{ needs.check.outputs.task-cache-key }}
+
       - name: Deploy the editor
         env:
-          STAGE: ${{ github.event_name == 'release' && 'prod' || 'preview' }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: pnpm exec alchemy deploy --stage "$STAGE" --yes --no-input
+        run: pnpm exec alchemy deploy --stage prod --yes --no-input
+
+      - name: Retire the preview stack
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          pnpm exec alchemy destroy --stage preview --dry-run --no-input
+          pnpm exec alchemy destroy --stage preview --yes --no-input

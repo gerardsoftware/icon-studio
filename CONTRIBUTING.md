@@ -108,6 +108,7 @@ pnpm test
 
 - `pnpm check` checks formatting, lint rules, and types. The [pre-commit hook](.vite-hooks/pre-commit) also runs Vite+ on staged files and can apply fixes.
 - `pnpm build` uses the Vite+ task cache. Run `pnpm exec vp run --last-details` after a build to inspect cache hits.
+- GitHub Actions restores the Vite+ cache after installation. Pull requests reuse cached builds and always run checks and tests.
 - To run one test file, pass its path to `pnpm test`. For example, run `pnpm test apps/cli/tests/cli.test.ts`.
 
 ## Testing a Local Package
@@ -152,17 +153,10 @@ Configure [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/) f
 
 ## Cloudflare Workers
 
-[Deploy Studio](.github/workflows/deploy.yml) validates changesets, builds the workspace, runs tests, and packs the CLI. Pull requests run checks only.
+[Deploy Studio](.github/workflows/deploy.yml) validates changesets, builds the workspace, runs tests, and packs the CLI. Pull requests and pushes to `main` run these checks without deploying.
 
-| Event                                           | Alchemy Stage | Destination                                                               |
-| ----------------------------------------------- | ------------- | ------------------------------------------------------------------------- |
-| Push to `main`                                  | `preview`     | Shared `icon-studio-preview` Worker on `workers.dev`                      |
-| Published GitHub release, excluding prereleases | `prod`        | [Icon Studio](https://icon-studio.gerardsoftware.com/) at the release tag |
-
-The [Alchemy stack](alchemy.run.ts) serves `apps/web/dist/client` as a single-page application. Only production binds the [public domain](apps/web/src/lib/site.ts). Both builds use that domain for canonical links and social cards.
+Publishing a stable GitHub release deploys its tag to [Icon Studio](https://icon-studio.gerard.software/). The [Alchemy stack](alchemy.run.ts) serves `apps/web/dist/client` as a single-page application. The [public domain](apps/web/src/lib/site.ts) also sets the canonical URL and social card links.
 
 Provide `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` through GitHub Actions secrets. The Cloudflare account must have access to the domain and the `alchemy` state Worker.
 
-To inspect a deployment locally, connect your account with `pnpm exec alchemy profile edit`. Run `pnpm exec alchemy plan --stage preview` or `pnpm exec alchemy plan --stage prod`. On first use, Alchemy may prompt to create the state Worker.
-
-The editor keeps projects in the browser. Download a backup before switching between preview and production.
+To inspect a deployment locally, connect your account with `pnpm exec alchemy profile edit`. Run `pnpm exec alchemy plan --stage prod`. On first use, Alchemy may prompt to create the state Worker.
