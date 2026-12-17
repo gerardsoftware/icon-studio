@@ -10,7 +10,7 @@
     "lint": "vp lint",
     "fmt": "vp fmt",
     "test": "vp test",
-    "build:icons": "pnpm dev build assets/icon.json",
+    "build:icons": "pnpm dev build assets/icon.json && node apps/web/scripts/social-images.mjs",
     "build": "vp run --cache --filter \"!icon-studio-workspace\" build",
     "version-packages": "changepress version && pnpm install --lockfile-only --ignore-scripts --no-frozen-lockfile"
   },

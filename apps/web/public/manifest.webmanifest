@@ -4,6 +4,27 @@
   "start_url": "/",
   "display": "standalone",
   "id": "/",
+  "description": "Design icons with layered artwork and export them for the web, iOS, Android, Windows, and macOS.",
+  "lang": "en",
+  "dir": "ltr",
+  "categories": [
+    "graphics",
+    "productivity"
+  ],
+  "shortcuts": [
+    {
+      "name": "Design an Icon",
+      "url": "/design"
+    },
+    {
+      "name": "Build Icons",
+      "url": "/build"
+    },
+    {
+      "name": "View Recipe",
+      "url": "/recipe"
+    }
+  ],
   "scope": "/",
   "background_color": "#ffffff",
   "theme_color": "#f6821f",

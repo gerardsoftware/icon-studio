@@ -28,6 +28,7 @@ export default defineConfig({
     singleQuote: true,
     ignorePatterns: [
       'pnpm-lock.yaml',
+      'apps/web/public/manifest.webmanifest',
       'dist/**',
       'packages/*/dist/**',
       'examples/**/dist/**',

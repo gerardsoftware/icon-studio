@@ -1,3 +1,8 @@
+<picture>
+  <source type="image/svg+xml" srcset="https://raw.githubusercontent.com/gerardsoftware/icon-studio/main/assets/icon.svg">
+  <img src="https://raw.githubusercontent.com/gerardsoftware/icon-studio/main/apps/web/public/icon-192.png" width="80" height="80" alt="">
+</picture>
+
 # Icon Studio
 
 Build favicons, launcher icons, and desktop icons from one `icon.json` recipe. Run the `icon-studio` CLI or import [`defineIcon`](#node-api) in JavaScript or TypeScript.
