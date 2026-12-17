@@ -62,6 +62,7 @@ jobs:
 
       - name: Build
         env:
+          NODE_ENV: production
           VITE_DEPLOY_STAGE: prod
         run: pnpm build
 

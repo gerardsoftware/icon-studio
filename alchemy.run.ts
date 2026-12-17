@@ -15,7 +15,7 @@ export default Stack(
     const site = yield* Website.StaticSite('Site', {
       name: stage === 'prod' ? 'icon-studio' : stage === 'preview' ? 'icon-studio-preview' : undefined,
       domain: stage === 'prod' ? SiteDomain : undefined,
-      env: { VITE_DEPLOY_STAGE: stage },
+      env: { NODE_ENV: 'production', VITE_DEPLOY_STAGE: stage },
       command: 'vp run --cache --filter @icon-studio/web... build',
       outdir: 'apps/web/dist/client',
       assets: { notFoundHandling: 'single-page-application' },
