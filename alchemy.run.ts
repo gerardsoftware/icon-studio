@@ -16,7 +16,7 @@ export default Stack(
       name: stage === 'prod' ? 'icon-studio' : stage === 'preview' ? 'icon-studio-preview' : undefined,
       domain: stage === 'prod' ? SiteDomain : undefined,
       env: { VITE_DEPLOY_STAGE: stage },
-      command: 'vp run --filter @icon-studio/web... build',
+      command: 'vp run --cache --filter @icon-studio/web... build',
       outdir: 'apps/web/dist/client',
       assets: { notFoundHandling: 'single-page-application' },
       dev: { command: 'vp run dev:web' },

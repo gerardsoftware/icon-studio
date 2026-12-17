@@ -9,6 +9,8 @@ on:
     outputs:
       archive:
         value: ${{ jobs.check.outputs.archive }}
+      task-cache-key:
+        value: ${{ jobs.check.outputs.task-cache-key }}
 
 permissions:
   contents: read
@@ -19,6 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       archive: ${{ steps.pack.outputs.pack-dir-artifact-id }}
+      task-cache-key: ${{ steps.vite-task-cache.outputs.cache-primary-key }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -42,6 +45,15 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile --ignore-scripts
 
+      - name: Restore Vite+ task cache
+        id: vite-task-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: node_modules/.vite/task-cache
+          key: vite-task-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            vite-task-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Format, lint, and typecheck
         run: pnpm check
 
@@ -49,6 +61,8 @@ jobs:
         run: pnpm exec changepress check
 
       - name: Build
+        env:
+          VITE_DEPLOY_STAGE: prod
         run: pnpm build
 
       - name: Test
@@ -89,3 +103,10 @@ jobs:
           await icon.build({ only: ['web'], dir: 'result' });
           JS
           test -s result/web/favicon.ico
+
+      - name: Save Vite+ task cache
+        if: inputs.publish-plan == '' && github.event_name != 'pull_request'
+        uses: actions/cache/save@v6
+        with:
+          path: node_modules/.vite/task-cache
+          key: ${{ steps.vite-task-cache.outputs.cache-primary-key }}
