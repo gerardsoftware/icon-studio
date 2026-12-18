@@ -155,7 +155,7 @@ Configure [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/) f
 
 [Deploy Studio](.github/workflows/deploy.yml) validates changesets, builds the workspace, runs tests, and packs the CLI. Pull requests and pushes to `main` run these checks without deploying.
 
-Publishing a stable GitHub release deploys its tag to [Icon Studio](https://icon-studio.gerard.software/). The [Alchemy stack](alchemy.run.ts) serves `apps/web/dist/client` as a single-page application. The [public domain](apps/web/src/lib/site.ts) also sets the canonical URL and social card links.
+Merging a Changesets release pull request that bumps `@icon-studio/web` deploys [Icon Studio](https://icon-studio.gerard.software/). The [Alchemy stack](alchemy.run.ts) serves `apps/web/dist/client` as a single-page application. The [public domain](apps/web/src/lib/site.ts) also sets the canonical URL and social card links.
 
 Provide `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` through GitHub Actions secrets. The Cloudflare account must have access to the domain and the `alchemy` state Worker.
 
