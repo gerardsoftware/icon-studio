@@ -115,7 +115,7 @@ export { decodePng, encodePng, inspectPng, readPngSize } from './packaging/png.t
 export type { DecodedPng, PngEncodeOptions, PngInspection } from './packaging/png.ts';
 export { createImageOps } from './image-engine.ts';
 export type { DownsampleOptions, ImageEngine, ImageOps, Rasterizer, SvgRasterOptions } from './image-engine.ts';
-export { applyCircleMaskInPlace, createPixelImageEngine } from './packaging/pixel-engine.ts';
+export { applyCircleMaskInPlace, createPixelImageEngine, getContainedSvgSize } from './packaging/pixel-engine.ts';
 export { createBrowserImageEngine, createBrowserRasterizer } from './browser-rasterizer.ts';
 export type {
   AlphaPolicy,

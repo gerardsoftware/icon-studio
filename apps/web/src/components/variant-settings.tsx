@@ -1,4 +1,9 @@
-import { getAndroidMonochrome, encodeBase64, ensureSvgDimensions } from '@icon-studio/core/browser';
+import {
+  getAndroidMonochrome,
+  getContainedSvgSize,
+  encodeBase64,
+  ensureSvgDimensions,
+} from '@icon-studio/core/browser';
 import { Menu, MenuContent, MenuItem, MenuTrigger } from '@ui-sdk/react/menu';
 import {
   ArrowDownIcon,
@@ -269,7 +274,7 @@ export function useMonoMask(check: RecipeCheck | null, config?: StudioState['con
     const previewConfig = hasMono(config)
       ? config
       : { ...config, androidThemed: 'logo' as const, monoLayers: config.monoLayers ?? [] };
-    const { svg, scale } = getAndroidMonochrome({
+    const { svg, scale, source } = getAndroidMonochrome({
       ...check.resolved,
       variants: undefined,
       config: { ...previewConfig, variants: undefined },
@@ -280,12 +285,13 @@ export function useMonoMask(check: RecipeCheck | null, config?: StudioState['con
     const encoded = encodeBase64(new TextEncoder().encode(ensureSvgDimensions(svg)));
     return {
       url: `data:image/svg+xml;base64,${encoded}`,
-      scale,
+      ...(source === 'asset' ? getContainedSvgSize(svg, scale) : { width: scale, height: scale }),
     };
   }, [check, config]);
 }
 
 export function MonoIcon({ preview }: { preview: NonNullable<ReturnType<typeof useMonoMask>> }) {
+  const span = getAndroidPreviewLayerSize(100);
   return (
     <div
       role="img"
@@ -297,7 +303,7 @@ export function MonoIcon({ preview }: { preview: NonNullable<ReturnType<typeof u
         className="size-full rounded-[inherit] mask-center mask-no-repeat"
         style={{
           maskImage: `url(${preview.url})`,
-          maskSize: `${getAndroidPreviewLayerSize(100) * preview.scale}%`,
+          maskSize: `${span * preview.width}% ${span * preview.height}%`,
           backgroundColor: `rgb(${ThemedForeground.join(' ')})`,
         }}
       />
@@ -321,9 +327,10 @@ function MonoSurface({
   const painting = useRef(false);
   useEffect(() => {
     latest.current = async () => {
-      const span = getAndroidPreviewLayerSize(size) * preview.scale;
-      const inset = (size - span) / 2;
-      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}"><image x="${inset}" y="${inset}" width="${span}" height="${span}" preserveAspectRatio="none" href="${preview.url}"/></svg>`;
+      const span = getAndroidPreviewLayerSize(size);
+      const width = span * preview.width;
+      const height = span * preview.height;
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}"><image x="${(size - width) / 2}" y="${(size - height) / 2}" width="${width}" height="${height}" preserveAspectRatio="none" href="${preview.url}"/></svg>`;
       const { rgba: data } = await engine.paintArtwork(svg, size);
       if (latest.current) {
         const rgba = composeAndroidViewport(data, size, size);

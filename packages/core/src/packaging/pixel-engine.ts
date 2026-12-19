@@ -149,12 +149,17 @@ function resolveSamples(pixels: PixelBuffer, size: number): Surface {
   return result;
 }
 
-/** Wraps `svg` in a `size` × `size` canvas with the artwork contain-fitted and centered. */
-function containSvg(svg: string, size: number) {
+/** Fit the longer side to the requested span for both launcher previews and exports. */
+export function getContainedSvgSize(svg: string, size: number) {
   const natural = readSvgSize(svg);
   const fit = natural.width > 0 && natural.height > 0 ? size / Math.max(natural.width, natural.height) : 1;
   const width = natural.width > 0 ? natural.width * fit : size;
   const height = natural.height > 0 ? natural.height * fit : size;
+  return { width, height };
+}
+
+function containSvg(svg: string, size: number) {
+  const { width, height } = getContainedSvgSize(svg, size);
   const normalized = ensureSvgNamespace(svg);
   const href = `data:image/svg+xml;base64,${encodeBase64(new TextEncoder().encode(normalized))}`;
   return (
