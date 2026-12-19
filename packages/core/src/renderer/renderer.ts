@@ -1,4 +1,5 @@
 import type { ImageEngine } from '#image-engine';
+import { applyCircleMaskInPlace } from '#packaging/pixel-engine';
 import { decodePng, readPngSize } from '#packaging/png';
 import type { AppearanceMode, EnclosurePolicy, NativeRecipe } from '#recipe/schema';
 
@@ -56,7 +57,7 @@ export async function renderCheckedPng(
 export function createPreviewRenderer(engine: ImageEngine, renderer: IconRenderer): PreviewRenderer {
   const preview = renderer.createPreview?.(engine);
   return async (recipe, options) => {
-    if (!preview || options.enclosure === 'circle') {
+    if (!preview) {
       return decodePng(await renderCheckedPng(renderer, recipe, options, engine)).data;
     }
     const rgba = await preview(recipe, options);
@@ -64,6 +65,9 @@ export function createPreviewRenderer(engine: ImageEngine, renderer: IconRendere
       throw new Error(
         `${renderer.info.renderer} returned the wrong number of RGBA samples for a ${options.size}px preview`,
       );
+    }
+    if (options.enclosure === 'circle') {
+      applyCircleMaskInPlace(rgba, options.size);
     }
     return rgba;
   };

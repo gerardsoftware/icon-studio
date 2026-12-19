@@ -1,0 +1,107 @@
+import { expect, it } from 'vite-plus/test';
+
+import { encodePng } from '#packaging/png';
+import { encodeBase64 } from '#recipe/encoding';
+import { rasterizeComplexSvg } from '#renderer/complex-svg';
+
+async function render(body: string) {
+  const { data } = await rasterizeComplexSvg(`<svg viewBox="0 0 40 20">${body}</svg>`, 40, 20);
+  return (x: number, y = 10) => Array.from(data.subarray((40 * y + x) * 4, (40 * y + x) * 4 + 4));
+}
+
+it('clips nested viewports and applies a luminance mask to the whole use instance', async () => {
+  const pixel = await render(`
+    <defs><rect id="tile" x="-10" width="40" height="20"/></defs>
+    <mask id="cut"><rect width="40" height="20" fill="white"/><circle cx="20" cy="10" r="4"/></mask>
+    <g mask="url(#cut)" opacity=".5">
+      <svg x="10" width="20" height="20" viewBox="0 0 20 20" overflow="hidden">
+        <use href="#tile"/><use href="#tile" fill="red"/>
+      </svg>
+    </g>`);
+  expect(pixel(8)[3]).toBe(0);
+  expect(pixel(12)).toEqual([255, 0, 0, 128]);
+  expect(pixel(20)[3]).toBe(0);
+  expect(pixel(31)[3]).toBe(0);
+});
+
+it('colors a monochrome export through a white alpha silhouette and an object bounding box gradient', async () => {
+  const pixel = await render(`
+    <filter id="white"><feColorMatrix values="0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 1 0"/></filter>
+    <mask id="m"><g filter="url(#white)"><rect x="10" width="20" height="20"/></g></mask>
+    <linearGradient id="fade"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+    <rect x="10" width="20" height="20" fill="url(#fade)" mask="url(#m)"/>`);
+  expect(pixel(5)[3]).toBe(0);
+  expect(pixel(11)[0]).toBeGreaterThan(220);
+  expect(pixel(28)[2]).toBeGreaterThan(220);
+});
+
+it('keeps embedded SVG references local and decodes PNGs without a browser', async () => {
+  const svg = encodeBase64(
+    new TextEncoder().encode(
+      '<svg width="10" height="10"><defs><rect id="tile" width="5" height="10"/></defs><use href="#tile" fill="blue"/></svg>',
+    ),
+  );
+  const png = encodeBase64(encodePng(new Uint8Array([255, 0, 0, 255]), 1, 1));
+  const pixel = await render(`<defs><circle id="tile" r="1"/></defs>
+    <image width="20" height="20" href="data:image/svg+xml;base64,${svg}"/>
+    <image x="20" width="20" height="20" xlink:href="data:image/png;base64,${png}"/>`);
+  expect(pixel(4)).toEqual([0, 0, 255, 255]);
+  expect(pixel(16)[3]).toBe(0);
+  expect(pixel(30)).toEqual([255, 0, 0, 255]);
+});
+
+it('applies dashed stylesheet strokes under transformed clip paths', async () => {
+  const pixel = await render(`<style>.line { stroke: blue; stroke-width: 4; stroke-dasharray: 5 5 }</style>
+    <clipPath id="crop" transform="translate(10 0)"><rect width="30" height="20"/></clipPath>
+    <path class="line" d="M0 10 H40" clip-path="url(#crop)"/>`);
+  expect(pixel(2)[3]).toBe(0);
+  expect(pixel(12)).toEqual([0, 0, 255, 255]);
+  expect(pixel(17)[3]).toBe(0);
+});
+
+it('merges named shadow filter inputs behind the source', async () => {
+  const pixel = await render(`<filter id="shadow" filterUnits="userSpaceOnUse">
+    <feGaussianBlur in="SourceAlpha" stdDeviation="1"/><feOffset dx="12" result="shift"/>
+    <feFlood flood-color="blue"/><feComposite in2="shift" operator="in" result="shadow"/>
+    <feMerge><feMergeNode in="shadow"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+    <rect x="4" y="5" width="10" height="10" fill="red" filter="url(#shadow)"/>`);
+  expect(pixel(8)).toEqual([255, 0, 0, 255]);
+  expect(pixel(20)).toEqual([0, 0, 255, 255]);
+  expect(pixel(26)[3]).toBeGreaterThan(0);
+  expect(pixel(30)[3]).toBe(0);
+});
+
+it.each([
+  ['<use id="loop" href="#loop"/>', /Circular SVG/],
+  ['<mask id="loop" mask="url(#loop)"/><rect width="10" height="10" mask="url(#loop)"/>', /Circular SVG/],
+  ['<unknown/>', /Unsupported SVG element/],
+  [
+    '<image width="20" height="20" href="data:image/svg+xml,%3Csvg%20viewBox=%220%200%201%201%22%3E%3Cscript/%3E%3C/svg%3E"/>',
+    /script/i,
+  ],
+])('rejects unsafe or unsupported drawing %s', async (body, message) => {
+  await expect(render(body)).rejects.toThrow(message);
+});
+
+it('resolves object-relative alpha masks against transformed group contents', async () => {
+  const pixel = await render(`<mask id="half" maskContentUnits="objectBoundingBox" mask-type="alpha">
+    <rect width=".5" height="1" fill="black"/></mask>
+    <g mask="url(#half)"><rect transform="translate(20 0)" width="16" height="20"/></g>`);
+  expect(pixel(24)[3]).toBe(255);
+  expect(pixel(32)[3]).toBe(0);
+});
+
+it('clips filtered groups and use instances relative to their artwork without clearing the backdrop', async () => {
+  const pixel = await render(`<filter id="half" x="0" width="50%"><feOffset dx="0"/></filter>
+    <defs><rect id="tile" width="16" height="10" fill="red"/></defs>
+    <rect width="40" height="20" fill="blue"/>
+    <g filter="url(#half)" fill="red">
+      <rect transform="translate(20 0)" width="8" height="10"/>
+      <rect x="28" width="8" height="10"/>
+    </g>
+    <use href="#tile" x="20" y="10" filter="url(#half)"/>`);
+  for (const y of [5, 15]) {
+    expect(pixel(27, y)).toEqual([255, 0, 0, 255]);
+    expect(pixel(28, y)).toEqual([0, 0, 255, 255]);
+  }
+});

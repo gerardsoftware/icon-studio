@@ -1,3 +1,6 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import { readFile } from 'node:fs/promises';
 import tailwindcss from '@tailwindcss/vite';
 import { tanstackStart } from '@tanstack/react-start/plugin/vite';
@@ -13,6 +16,7 @@ const ViteManifestChunkSchema = Schema.Struct({
   file: Schema.String,
   src: Schema.optional(Schema.String),
   isEntry: Schema.optional(Schema.Boolean),
+  isWorkerEntry: Schema.optional(Schema.Boolean),
   assets: Schema.optional(Schema.Array(Schema.String)),
   css: Schema.optional(Schema.Array(Schema.String)),
   imports: Schema.optional(Schema.Array(Schema.String)),
@@ -27,11 +31,13 @@ async function reachableAssets(): Promise<Set<string>> {
     JSON.parse(await readFile(new URL('./dist/client/.vite/manifest.json', import.meta.url), 'utf8')),
   );
   const files = new Set<string>();
+  const visited = new Set<ViteManifestChunk>();
 
   function include(chunk: ViteManifestChunk | undefined) {
-    if (!chunk || files.has(chunk.file)) {
+    if (!chunk || visited.has(chunk)) {
       return;
     }
+    visited.add(chunk);
     files.add(chunk.file);
     for (const asset of [...(chunk.assets ?? []), ...(chunk.css ?? [])]) {
       files.add(asset);
@@ -50,7 +56,7 @@ async function reachableAssets(): Promise<Set<string>> {
   }
 
   for (const chunk of Object.values(bundle)) {
-    if (chunk.isEntry || /\.(css|woff2)$/.test(chunk.file)) {
+    if (chunk.isEntry || chunk.isWorkerEntry || /\.(css|woff2)$/.test(chunk.file)) {
       include(chunk);
     }
   }
@@ -62,13 +68,48 @@ function isVitePlugin(option: PluginOption): option is Plugin {
   return Boolean(option && typeof option === 'object' && !Array.isArray(option) && 'name' in option);
 }
 
+function presetThumbnails(): Plugin {
+  return {
+    name: 'icon-studio:preset-thumbnails',
+    apply: 'build',
+    async generateBundle() {
+      if (this.environment.name !== 'client') {
+        return;
+      }
+      // Run against the same source as the client, even on a clean checkout
+      // without a built core package. Let Node release Skia before bundling SSR.
+      const script = fileURLToPath(new URL('./src/presets/render-thumbnails.ts', import.meta.url));
+      const { stdout } = await promisify(execFile)(process.execPath, [`--conditions=${SourceCondition}`, script]);
+      const thumbnails = Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.String))(JSON.parse(stdout));
+      for (const [id, data] of Object.entries(thumbnails)) {
+        this.emitFile({ type: 'asset', fileName: `presets/${id}.png`, source: Buffer.from(data, 'base64') });
+      }
+    },
+  };
+}
+
+function canvasNotices(): Plugin {
+  return {
+    name: 'icon-studio:canvas-notices',
+    apply: 'build',
+    async generateBundle() {
+      if (this.environment.name === 'client') {
+        const notices = new URL(import.meta.resolve('@open-pencil/canvaskit/dist/THIRD-PARTY-NOTICES.md'));
+        this.emitFile({ type: 'asset', fileName: 'canvaskit-notices.txt', source: await readFile(notices) });
+      }
+    },
+  };
+}
+
 function clientOnlyPwa(): Array<PluginOption> {
   const plugins = TanStackVitePWAPlugin({
     manifest: false,
     registerType: 'prompt',
+    // CanvasKit ships a 9.5 MiB binary. Keep it available for offline design sessions.
+    maximumFileSizeToCacheInBytes: 12 * 1024 * 1024,
     generateSW: {
       cleanupOutdatedCaches: true,
-      globPatterns: ['**/*.{js,css,html,woff2,ico,svg,png,webmanifest}'],
+      globPatterns: ['**/*.{js,css,html,woff2,ico,svg,png,webmanifest,wasm}'],
       globIgnores: ['og.png', 'twitter.png', 'head.html', '.vite/**'],
       navigateFallback: '/',
       navigateFallbackAllowlist: [/^\/(?:(?:design|build|recipe)(?:\/[^/]+)?\/?)?$/],
@@ -114,24 +155,41 @@ export default defineConfig({
     tanstackStart({ spa: { enabled: true, prerender: { outputPath: '/index' } } }),
     viteReact(),
     tailwindcss(),
+    canvasNotices(),
+    presetThumbnails(),
     clientOnlyPwa(),
   ],
   environments: {
     client: { build: { outDir: 'dist/client' } },
     ssr: { build: { outDir: 'dist/server' } },
   },
-  resolve: { conditions: [SourceCondition, ...defaultClientConditions] },
+  resolve: {
+    conditions: [SourceCondition, ...defaultClientConditions],
+    alias: { unifont: fileURLToPath(new URL('../../packages/core/src/renderer/no-web-fonts.ts', import.meta.url)) },
+  },
   worker: { format: 'es' },
   build: {
     outDir: 'dist/client',
     manifest: true,
     rolldownOptions: {
+      // The core barrel also exports the renderer and packaging APIs. They
+      // have no import-time setup, so the UI can drop unused worker code.
+      treeshake: {
+        moduleSideEffects: [
+          { test: /packages[\\/]core[\\/]src[\\/](?:renderer|actions|packaging|browser\.ts)/, sideEffects: false },
+        ],
+      },
       output: {
-        // Keeps each vendor in its own chunk, so no single chunk crosses the size warning.
         codeSplitting: {
           groups: [
             { name: 'effect', test: /node_modules[\\/]effect[\\/]/ },
-            { name: 'icon-core', test: /packages[\\/]core[\\/]/ },
+            // Group the shared recipe code alone. Recursively grouping the
+            // renderer would force lazy Skia and SVG modules into the main chunk.
+            {
+              name: 'icon-core',
+              test: /packages[\\/]core[\\/]src[\\/]recipe[\\/]/,
+              includeDependenciesRecursively: false,
+            },
             { name: 'tanstack-db', test: /node_modules[\\/]@tanstack[\\/](?:react-)?db[\\/]/ },
             { name: 'ui-sdk', test: /node_modules[\\/]@ui-sdk[\\/]/ },
             { name: 'react', test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/ },

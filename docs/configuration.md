@@ -65,6 +65,8 @@ For example, this layer draws a circle in the upper right of a 24 × 24 frame.
 - `transform` preserves SVG transforms such as `translate(4 8) scale(2)`.
 - `paint` holds source SVG attributes, including inherited fills and strokes. Both `fill-rule` and `clip-rule` accept `evenodd` or `nonzero`. Use the layer’s `fill` to override the source color. Use `variants.<id>.layers.<layerId>.shape` to override geometry in one variant.
 
+A centered stroke can extend beyond a shape’s source frame without changing its scale. If the stroke reaches the final icon boundary, reduce the layer’s `scale` to leave room.
+
 ### Linked SVG Shapes
 
 To create a separate SVG from a shape or group, choose [Use as Asset](editor.md#layer-and-group-assets) in Studio. To use an existing SVG file, reference it in `assets`. A `vector` layer selects a shape by its SVG ID. Set `element` to the ID without the leading `#`.

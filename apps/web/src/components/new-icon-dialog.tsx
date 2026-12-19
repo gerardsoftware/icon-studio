@@ -48,5 +48,18 @@ export function NewIconDialog(props: {
 
 export function PresetPreview({ engine, preset }: { readonly engine: StudioEngine; readonly preset: Preset }) {
   const files = useMemo(() => new Map(Object.entries(preset.files)), [preset]);
+  // Only the exact built-in definitions have corresponding build assets.
+  // An edited project can share a preset ID while its artwork differs.
+  if (import.meta.env.PROD && Presets.includes(preset)) {
+    return (
+      <img
+        src={`${import.meta.env.BASE_URL}presets/${preset.id}.png`}
+        alt=""
+        width={128}
+        height={128}
+        className="size-16 shrink-0 rounded-2xl"
+      />
+    );
+  }
   return <IconThumbnail engine={engine} config={preset.config} files={files} />;
 }

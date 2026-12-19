@@ -86,7 +86,9 @@ export function Stage(
 ) {
   // The canvas and layer list share the same decoded images and visible bounds.
   const [imageVersion, setImageVersion] = useState(0);
-  const [images] = useState(() => new ImageCache(() => setImageVersion((version) => version + 1)));
+  const [images] = useState(
+    () => new ImageCache(() => setImageVersion((version) => version + 1), props.engine.paintArtwork),
+  );
   // Strict Mode immediately reattaches the same image cache. Keep URLs alive for that mount.
   const cacheMounted = useRef(false);
   useEffect(() => {

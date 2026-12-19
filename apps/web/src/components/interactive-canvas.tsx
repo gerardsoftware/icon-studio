@@ -1,6 +1,6 @@
-// The Studio artboard displays complete material renders from the worker alongside interactive layer handles.
+// The OpenPencil scene owns editable layer geometry. The worker supplies material and platform previews.
 
-import type { ImageLayerSpec, LayerSpec } from '@icon-studio/core/browser';
+import type { LayerSpec } from '@icon-studio/core/browser';
 import { useKeyHold } from '@tanstack/react-hotkeys';
 import {
   Columns3Icon,
@@ -17,7 +17,10 @@ import {
 import { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Dispatch, PointerEvent, ReactNode } from 'react';
 
-import { ActualSizes, CompareDesigns, PreviewCanvas } from '#components/canvas-previews';
+import { ActualSizes, CompareDesigns } from '#components/canvas-previews';
+import { PencilCanvas } from '#components/pencil-canvas';
+import { canEditPoints, PencilPoints } from '#components/pencil-points';
+import { editLayouts, usePencilScene } from '#studio/use-pencil-scene';
 import { KeylineOverlay, KeylinePicker } from '#components/keylines';
 import type { KeylineSettings } from '#components/keylines';
 import { getKeylines } from '#studio/keylines';
@@ -37,7 +40,6 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '#components/ui/tooltip'
 import type { StudioEngine } from '#engine/studio-engine';
 import {
   alignSelection,
-  rotatePoint,
   rotateSelection,
   measureGaps,
   intersects,
@@ -51,11 +53,7 @@ import {
   getUnionBox,
   transformSelection,
   getLayerBox,
-  getLayerTransform,
-  getNaturalScale,
-  hitTest,
   isPickable,
-  listCanvasItems,
   layoutChanges,
   moveLayer,
   nudgeLayer,
@@ -67,7 +65,6 @@ import type {
   SelectionFrame,
   CanvasItem,
   CanvasView,
-  ImageSize,
   InkBounds,
   LayerBox,
   LayerTransform,
@@ -83,7 +80,7 @@ import { resolveSource } from '#studio/layer-art';
 import type { ImageCache } from '#studio/layer-art';
 import type { LayerRange } from '#studio/groups';
 import { contains, matchingGroup, rangeIndices, selectionRange, toggleSelection, groupsAt } from '#studio/groups';
-import { getFileExtension, isLocked, studioReducer, getDesignConfig } from '#studio/state';
+import { isLocked, studioReducer, getDesignConfig } from '#studio/state';
 import type { StudioAction, StudioState } from '#studio/state';
 
 export type Backdrop = 'dots' | 'checkered' | 'wallpaper';
@@ -97,8 +94,6 @@ const ZoomStep = 1.25;
 const useIsomorphicLayoutEffect = typeof document === 'undefined' ? useEffect : useLayoutEffect;
 const WheelZoomRate = 0.0015;
 const HandleCorners = ['nw', 'ne', 'sw', 'se'] as const;
-const UnknownSvgScale = 80;
-const UnknownRasterScale = 100;
 const NoLayers: ReadonlyArray<LayerSpec> = [];
 const ArrowDirections = new Map<string, Point>([
   ['ArrowLeft', { x: -1, y: 0 }],
@@ -148,7 +143,6 @@ type Gesture =
       readonly index: number;
       readonly start: LayerTransform;
       readonly frame?: SelectionFrame;
-      readonly size: ImageSize | null;
       readonly ink: InkBounds;
       readonly center: Point;
       readonly startPointer: Point;
@@ -209,6 +203,7 @@ export function InteractiveCanvas(
   const [extent, setExtent] = useState({ width: 0, height: 0 });
   const [movingGuide, setMovingGuide] = useState<{ guide: SnapGuide; index: number; remove: boolean }>();
   const visibleGuides = showRulers ? (state.guides ?? []) : [];
+  const [editingPath, setEditingPath] = useState<number | null>(null);
   const [hovered, setHovered] = useState<number | null>(null);
   const [isEditing, setIsEditing] = useState(false);
   const [isPanning, setIsPanning] = useState(false);
@@ -220,6 +215,23 @@ export function InteractiveCanvas(
   const sizesOnly = showSizes && short;
   const standalone = mono?.state.config.androidThemed === 'asset';
   const layers = standalone ? NoLayers : (state.config.recipe.layers ?? NoLayers);
+  const { scene, items, transforms } = usePencilScene(props.project.state, images, imageVersion, standalone);
+  const [pathPreview, setPathPreview] = useState<StudioState['config']['recipe']>();
+  const pointIndex =
+    scene &&
+    editingPath !== null &&
+    editingPath === state.selected &&
+    !state.range &&
+    !mono &&
+    !comparing &&
+    !sizesOnly &&
+    !isLocked(state, editingPath) &&
+    canEditPoints(state, editingPath)
+      ? editingPath
+      : null;
+  if (editingPath !== null && pointIndex === null) {
+    setEditingPath(null);
+  }
   const frameScale = mono && !standalone ? monoCanvasScale(mono.state.config) : 1;
   const [settings, setSettings] = useState<KeylineSettings>({ preset: 'Basic', horizontal: 0, vertical: 0 });
   const androidFrame = mono ? AndroidLayerScale / frameScale : 1;
@@ -230,12 +242,43 @@ export function InteractiveCanvas(
   const requestedSize = sizesOnly ? 128 : baseSize * canvasView.zoom;
   const project = mono?.state;
   const original = props.project.state;
-  const previewConfig = useMemo(() => {
-    if (draft?.duplicate) {
-      const copy = studioReducer(original, { type: 'duplicate-drag', range: draft.duplicate, layouts: draft.layouts });
-      return project ? copy.config : getDesignConfig(copy.config, copy.design);
+  // Allocate duplicate identities and remap groups once per gesture. Only the graph's layouts change on moves.
+  const duplicate = draft?.duplicate;
+  const copy = useMemo(() => {
+    if (!duplicate) {
+      return;
     }
-    if (!draft) {
+    const next = studioReducer(original, { type: 'duplicate-drag', range: duplicate, layouts: new Map() });
+    if (next === original || next.selected === null) {
+      return;
+    }
+    return { state: next, start: next.selected, indices: rangeIndices(duplicate) };
+  }, [original, duplicate]);
+  const previewConfig = useMemo(() => {
+    if (draft && copy) {
+      const { start, indices } = copy;
+      let current = copy.state;
+      if (project) {
+        for (const [offset, index] of indices.entries()) {
+          const layout = draft.layouts.get(index);
+          if (layout) {
+            current = editMono(current, { type: 'update-layout', index: start + offset, layout }) ?? current;
+          }
+        }
+        return current.config;
+      }
+      const config = getDesignConfig(current.config, current.design);
+      const layers = config.recipe.layers?.map((layer, index) => {
+        const source = indices[index - start];
+        const layout = source === undefined ? undefined : draft.layouts.get(source);
+        return layout && layer.type !== 'group' ? { ...layer, layout } : layer;
+      });
+      return { ...config, recipe: { ...config.recipe, layers } };
+    }
+    if (pointIndex !== null && pathPreview) {
+      return { ...state.config, recipe: pathPreview };
+    }
+    if (!draft || duplicate) {
       return project?.config ?? state.config;
     }
     if (project) {
@@ -245,17 +288,8 @@ export function InteractiveCanvas(
       }
       return current.config;
     }
-    return {
-      ...state.config,
-      recipe: {
-        ...state.config.recipe,
-        layers: layers.map((layer, index) => {
-          const layout = draft.layouts.get(index);
-          return layout && layer.type !== 'group' ? { ...layer, layout } : layer;
-        }),
-      },
-    };
-  }, [state.config, layers, draft, project, original]);
+    return scene ? { ...state.config, recipe: scene.project(state.config.recipe) } : state.config;
+  }, [state.config, scene, draft, project, copy, duplicate, pointIndex, pathPreview]);
   const transparent = !mono && (view.enclosure === 'transparent' || transparentVariant(previewConfig));
   const preview = useCanvasPreview(
     props.engine,
@@ -263,68 +297,12 @@ export function InteractiveCanvas(
     state.files,
     view,
     mono || pixelRatio === null ? null : Math.ceil((comparing ? baseSize : requestedSize) * pixelRatio),
+    draft ? requestedSize : undefined,
   );
-  // Keep the last complete frame at native resolution while zooming in.
+  // A draft keeps its artboard dimensions until the full-resolution frame arrives.
   const displaySize = mono
     ? requestedSize
-    : Math.min(requestedSize, (preview.result?.size ?? Infinity) / (pixelRatio ?? 1));
-
-  /**
-   * The art's size and ink box: the whole frame until the image loads, or when it proves fully transparent, which
-   * `isEmpty` reports.
-   */
-  function measureArt(layer: ImageLayerSpec) {
-    const source = layer.src === undefined ? undefined : resolveSource(state.files, layer.src);
-    if (source === undefined) {
-      return { source, size: null, ink: FullInk, isEmpty: false };
-    }
-    const ink = images.getInk(source) ?? FullInk;
-    return { source, size: images.measure(source), ink: ink === 'empty' ? FullInk : ink, isEmpty: ink === 'empty' };
-  }
-
-  const transforms = useMemo(() => {
-    const map = new Map<string, LayerTransform>();
-    const add = (layer: ImageLayerSpec, path: string) => {
-      const source = layer.src === undefined ? undefined : resolveSource(state.files, layer.src);
-      const size = source === undefined ? null : images.measure(source);
-      map.set(path, getLayerTransform(layer, getNaturalScale(size, getFallbackScale(layer))));
-    };
-    for (const [index, layer] of layers.entries()) {
-      if (layer.type === 'group') {
-        for (const [childIndex, child] of (layer.layers ?? []).entries()) {
-          add(child, `layers.${index}.layers.${childIndex}`);
-        }
-      } else {
-        add(layer, `layers.${index}`);
-      }
-    }
-    if (draft) {
-      for (const [index, layout] of draft.layouts) {
-        map.set(`layers.${index}`, layout);
-      }
-    }
-    return map;
-  }, [layers, state.files, images, draft]);
-
-  const ignoreOpacity = Boolean(mono);
-  // `imageVersion` re-measures once an image loads, when its ink bounds become known.
-  const items = useMemo(
-    () =>
-      listCanvasItems(
-        layers,
-        (layer, path) => {
-          const art = measureArt(layer);
-          const transform = transforms.get(path) ?? getLayerTransform(layer, getFallbackScale(layer));
-          // The compositor draws unresolved art as a shape layer, which needs a fill to show.
-          const paints = art.source === undefined ? (layer.fill?.type ?? 'none') !== 'none' : !art.isEmpty;
-          const bounds = art.source && transform.rotation ? images.rotatedBounds(art.source, transform) : undefined;
-          return { box: bounds ?? getLayerBox(transform, art.size, art.ink), hasInk: paints };
-        },
-        ignoreOpacity,
-      ),
-    // oxlint-disable-next-line react-hooks/exhaustive-deps -- `imageVersion` signals new ink bounds in `images`.
-    [layers, state.files, images, transforms, imageVersion, ignoreOpacity],
-  );
+    : Math.min(requestedSize, (preview.displayPixels ?? Infinity) / (pixelRatio ?? 1));
 
   // Fit the artboard to the viewport, and track the display's pixel ratio.
   useEffect(() => {
@@ -420,6 +398,7 @@ export function InteractiveCanvas(
   }
 
   function cancelGesture() {
+    scene?.cancelLayouts();
     gestureRef.current = null;
     setDraft(null);
     setGuides([]);
@@ -470,8 +449,9 @@ export function InteractiveCanvas(
     const layer = selection.count === 1 ? findImageLayer(index) : undefined;
     const start = members.get(index);
     if (layer && start?.rotation) {
-      const art = measureArt(layer);
-      const pivot = getLayerBox(start, art.size, art.ink);
+      const source = layer.src && resolveSource(state.files, layer.src);
+      const ink = source && images.getInk(source);
+      const pivot = getLayerBox(start, source ? images.measure(source) : null, ink && ink !== 'empty' ? ink : FullInk);
       return { box, members, pivot: { x: pivot.centerX, y: pivot.centerY } };
     }
     return { box, members };
@@ -491,14 +471,17 @@ export function InteractiveCanvas(
       if (!start) {
         return;
       }
-      const rotated = rotateSelection(frame, command.degrees - (start.rotation ?? 0)).get(index);
+      const rotated = stageLayouts(rotateSelection(frame, command.degrees - (start.rotation ?? 0))).get(index);
       if (rotated) {
         dispatch({ type: 'update-layout', index, layout: layoutChanges(start, rotated) });
       }
       return;
     }
     const boxes = new Map(items.map((item) => [item.index, item.box]));
-    commitFrame(frame, alignSelection(frame, boxes, command, !!range && !!matchingGroup(state.config, range)));
+    commitFrame(
+      frame,
+      stageLayouts(alignSelection(frame, boxes, command, !!range && !!matchingGroup(state.config, range))),
+    );
   });
 
   function select(selection?: LayerRange) {
@@ -529,24 +512,12 @@ export function InteractiveCanvas(
   }
 
   function pick(clientX: number, clientY: number) {
-    const point = toArtboard(clientX, clientY);
-    return hitTest(items, point, (item) => {
-      if (isLocked(state, item.index)) {
-        return false;
-      }
-      const layer = findImageLayer(item.index);
-      const transform = transforms.get(`layers.${item.index}`);
-      if (!layer?.src || !transform) {
-        return true;
-      }
-      const source = resolveSource(state.files, layer.src);
-      if (!source) {
-        return true;
-      }
-      const box = getLayerBox({ ...transform, rotation: 0 }, images.measure(source));
-      const local = rotatePoint({ x: point.x - box.centerX, y: point.y - box.centerY }, -(transform.rotation ?? 0));
-      return images.paints(source, local.x / box.width + 0.5, local.y / box.height + 0.5);
-    });
+    const index = scene?.pick(toArtboard(clientX, clientY));
+    return items.find((item) => item.index === index);
+  }
+
+  function stageLayouts(layouts: ReadonlyMap<number, LayerTransform>) {
+    return scene ? editLayouts(scene, layouts) : new Map<number, LayerTransform>();
   }
 
   function updateDraft(gesture: Exclude<Gesture, { kind: 'pan' | 'marquee' | 'guide' }>, transform: LayerTransform) {
@@ -554,7 +525,7 @@ export function InteractiveCanvas(
       ? transformSelection(gesture.frame, transform)
       : new Map([[gesture.index, transform]]);
     setDraft({
-      layouts,
+      layouts: stageLayouts(layouts),
       transform,
       mode: gesture.kind,
       siblings: gesture.siblings,
@@ -630,6 +601,9 @@ export function InteractiveCanvas(
     }
     if (sizesOnly || comparing || event.button !== 0) {
       return;
+    }
+    if (pointIndex !== null) {
+      setEditingPath(null);
     }
     const targetElement = insideControl(event.target, '[data-guide-axis]');
     const axis = targetElement && targetElement.getAttribute('data-guide-axis');
@@ -726,7 +700,16 @@ export function InteractiveCanvas(
     if (!viewport || !rect || !layer || !start || event.button !== 0) {
       return;
     }
-    const art = measureArt(layer);
+    // Express the graph's painted bounds in a unit square centered on the original pivot.
+    const source = getLayerBox(start, null);
+    const ink = frame
+      ? FullInk
+      : {
+          left: (item.box.left - source.left) / source.width,
+          top: (item.box.top - source.top) / source.height,
+          width: item.box.width / source.width,
+          height: item.box.height / source.height,
+        };
     event.stopPropagation();
     stopMotion();
     viewport.focus({ preventScroll: true });
@@ -745,8 +728,7 @@ export function InteractiveCanvas(
       index: item.index,
       start,
       frame,
-      size: frame ? null : art.size,
-      ink: frame ? FullInk : art.ink,
+      ink,
       center: {
         x: rect.left + (kind === 'rotate' && frame?.pivot ? frame.pivot.x : item.box.centerX) * rect.width,
         y: rect.top + (kind === 'rotate' && frame?.pivot ? frame.pivot.y : item.box.centerY) * rect.height,
@@ -796,7 +778,7 @@ export function InteractiveCanvas(
         const step = event.shiftKey ? 15 : 1;
         const rotation = Math.round((((delta + 540) % 360) - 180) / step) * step;
         setDraft({
-          layouts: rotateSelection(gesture.frame, rotation),
+          layouts: stageLayouts(rotateSelection(gesture.frame, rotation)),
           mode: 'rotate',
           siblings: gesture.siblings,
           transform: { ...IdentityTransform, rotation },
@@ -829,7 +811,7 @@ export function InteractiveCanvas(
       case 'scale': {
         const result = scaleLayerFromHandle(
           gesture.start,
-          gesture.size,
+          null,
           gesture.ink,
           gesture.center,
           gesture.startPointer,
@@ -885,10 +867,11 @@ export function InteractiveCanvas(
     }
     const frame = selectionFrame(index);
     if (frame) {
-      commitFrame(frame, transformSelection(frame, nudgeLayer(IdentityTransform, direction, step)));
+      commitFrame(frame, stageLayouts(transformSelection(frame, nudgeLayer(IdentityTransform, direction, step))));
       return;
     }
-    const layout = layoutChanges(start, nudgeLayer(start, direction, step));
+    const next = stageLayouts(new Map([[index, nudgeLayer(start, direction, step)]]));
+    const layout = layoutChanges(start, next.get(index) ?? start);
     if (Object.keys(layout).length) {
       dispatch({ type: 'update-layout', index, layout });
     }
@@ -911,6 +894,10 @@ export function InteractiveCanvas(
       nudgeCoarse: (event) => nudge(event, NudgeSteps.coarse),
       nudgeFine: (event) => nudge(event, NudgeSteps.fine),
       cancel: () => {
+        if (pointIndex !== null) {
+          setEditingPath(null);
+          return;
+        }
         if (gestureRef.current) {
           cancelGesture();
           return;
@@ -979,6 +966,10 @@ export function InteractiveCanvas(
           return;
         }
         const hit = pick(event.clientX, event.clientY);
+        if (hit && !range && !mono && !isLocked(state, hit.index) && canEditPoints(state, hit.index)) {
+          setEditingPath(hit.index);
+          return;
+        }
         if (!hit || !range) {
           return;
         }
@@ -1007,9 +998,14 @@ export function InteractiveCanvas(
         }}
       >
         {mono ? (
-          <MonoPreview check={mono.check} config={previewConfig} />
+          <MonoPreview
+            engine={props.engine}
+            check={mono.check}
+            config={previewConfig}
+            backingSize={requestedSize * (draft ? Math.min(1, pixelRatio ?? 1) : (pixelRatio ?? 1))}
+          />
         ) : (
-          preview.result && <PreviewCanvas result={preview.result} className={artboardLayer} />
+          <PencilCanvas result={preview.result} className={artboardLayer} />
         )}
         <KeylineOverlay scale={frameScale} visible={showKeylines} lines={keylines} />
         {/* The centered recipe frame accounts for Android's safe zone and launcher crop.
@@ -1033,67 +1029,80 @@ export function InteractiveCanvas(
           {movingGuide && !movingGuide.remove && (
             <GuideLine guide={movingGuide.guide} index={movingGuide.index} dragging active />
           )}
-          <svg
-            aria-hidden="true"
-            viewBox="0 0 100 100"
-            preserveAspectRatio="none"
-            className={cn(artboardLayer, 'pointer-events-none overflow-visible')}
-          >
-            {sidebarBounds && <BoxOutline box={sidebarBounds} isDashed={false} />}
-            {marquee && (
-              <rect
-                x={marquee.left * 100}
-                y={marquee.top * 100}
-                width={marquee.width * 100}
-                height={marquee.height * 100}
-                className="fill-brand/10 stroke-brand"
-                vectorEffect="non-scaling-stroke"
-              />
-            )}
-            {(marquee || (range && !matchingGroup(state.config, range))) &&
-              items
-                .filter(
-                  (item) =>
-                    isPickable(item) &&
-                    !isLocked(state, item.index) &&
-                    (marquee ? intersects(marquee, item.box) : range && contains(range, item.index)),
-                )
-                .map((item) => <BoxOutline key={item.index} box={item.box} isDashed />)}
-            {hoveredItem && <BoxOutline box={hoveredItem.box} isDashed={hoveredItem.isGroup} />}
-            {selectedItem && <BoxOutline box={selectedItem.box} isDashed={selectedItem.isGroup} />}
-            {selectedItem && guides.length > 0 && draft && (
-              <SnapLines marks={guides} box={selectedItem.box} siblings={draft.siblings} />
-            )}
-          </svg>
-          {hoveredItem && draft === null && !isPanning && <NameTag item={hoveredItem} />}
-          {selectedItem && <NameTag item={selectedItem} isSelected />}
-          {selectedItem && !selectionLocked && !selectedItem.isGroup && (
-            <div
-              aria-label="Rotate Selection"
-              title="Drag to rotate · Shift snaps to 15°"
-              onPointerDown={(event) => onHandlePointerDown(event, selectedItem, 'rotate')}
-              style={{
-                left: `${selectedItem.box.centerX * 100}%`,
-                top: `calc(${(selectedItem.box.top + selectedItem.box.height) * 100}% + 20px)`,
-              }}
-              className="absolute grid size-5 -translate-1/2 cursor-grab place-items-center rounded-full border border-brand bg-background text-link shadow-xs active:cursor-grabbing"
-            >
-              <RotateCwIcon className="size-3" />
-            </div>
+          {pointIndex !== null && scene ? (
+            <PencilPoints
+              scene={scene}
+              onPreview={setPathPreview}
+              index={pointIndex}
+              state={state}
+              dispatch={dispatch}
+              onClose={() => setEditingPath(null)}
+            />
+          ) : (
+            <>
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 100 100"
+                preserveAspectRatio="none"
+                className={cn(artboardLayer, 'pointer-events-none overflow-visible')}
+              >
+                {sidebarBounds && <BoxOutline box={sidebarBounds} isDashed={false} />}
+                {marquee && (
+                  <rect
+                    x={marquee.left * 100}
+                    y={marquee.top * 100}
+                    width={marquee.width * 100}
+                    height={marquee.height * 100}
+                    className="fill-brand/10 stroke-brand"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                )}
+                {(marquee || (range && !matchingGroup(state.config, range))) &&
+                  items
+                    .filter(
+                      (item) =>
+                        isPickable(item) &&
+                        !isLocked(state, item.index) &&
+                        (marquee ? intersects(marquee, item.box) : range && contains(range, item.index)),
+                    )
+                    .map((item) => <BoxOutline key={item.index} box={item.box} isDashed />)}
+                {hoveredItem && <BoxOutline box={hoveredItem.box} isDashed={hoveredItem.isGroup} />}
+                {selectedItem && <BoxOutline box={selectedItem.box} isDashed={selectedItem.isGroup} />}
+                {selectedItem && guides.length > 0 && draft && (
+                  <SnapLines marks={guides} box={selectedItem.box} siblings={draft.siblings} />
+                )}
+              </svg>
+              {hoveredItem && draft === null && !isPanning && <NameTag item={hoveredItem} />}
+              {selectedItem && <NameTag item={selectedItem} isSelected />}
+              {selectedItem && !selectionLocked && !selectedItem.isGroup && (
+                <div
+                  aria-label="Rotate Selection"
+                  title="Drag to rotate · Shift snaps to 15°"
+                  onPointerDown={(event) => onHandlePointerDown(event, selectedItem, 'rotate')}
+                  style={{
+                    left: `${selectedItem.box.centerX * 100}%`,
+                    top: `calc(${(selectedItem.box.top + selectedItem.box.height) * 100}% + 20px)`,
+                  }}
+                  className="absolute grid size-5 -translate-1/2 cursor-grab place-items-center rounded-full border border-brand bg-background text-link shadow-xs active:cursor-grabbing"
+                >
+                  <RotateCwIcon className="size-3" />
+                </div>
+              )}
+              {draft?.mode === 'move' && selectedItem && <GapLabels box={selectedItem.box} siblings={draft.siblings} />}
+              {selectedItem &&
+                !selectionLocked &&
+                !selectedItem.isGroup &&
+                HandleCorners.map((corner) => (
+                  <div
+                    key={corner}
+                    data-corner={corner}
+                    onPointerDown={(event) => onHandlePointerDown(event, selectedItem)}
+                    className={cn(handle, HandleCursors[corner])}
+                    style={getHandlePosition(selectedItem.box, corner)}
+                  />
+                ))}
+            </>
           )}
-          {draft?.mode === 'move' && selectedItem && <GapLabels box={selectedItem.box} siblings={draft.siblings} />}
-          {selectedItem &&
-            !selectionLocked &&
-            !selectedItem.isGroup &&
-            HandleCorners.map((corner) => (
-              <div
-                key={corner}
-                data-corner={corner}
-                onPointerDown={(event) => onHandlePointerDown(event, selectedItem)}
-                className={cn(handle, HandleCursors[corner])}
-                style={getHandlePosition(selectedItem.box, corner)}
-              />
-            ))}
         </div>
       </div>
 
@@ -1405,17 +1414,6 @@ function getHandlePosition(box: LayerBox, corner: HandleCorner) {
   const x = corner.endsWith('w') ? box.left : box.left + box.width;
   const y = corner.startsWith('n') ? box.top : box.top + box.height;
   return { left: `${x * 100}%`, top: `${y * 100}%` };
-}
-
-/** The scale a layer of unknown size falls back to, as the resolver chooses it. */
-function getFallbackScale(layer: ImageLayerSpec) {
-  if (layer.src === undefined) {
-    return UnknownSvgScale;
-  }
-  const extension = getFileExtension(layer.src);
-  return extension === 'svg' || layer.src.startsWith('<') || layer.src.startsWith('data:image/svg')
-    ? UnknownSvgScale
-    : UnknownRasterScale;
 }
 
 function insideControl(target: EventTarget | null, selector: string) {

@@ -5,6 +5,8 @@ import {
   composeVectorFavicon,
   deriveMonochromeSvg,
   createRendererSession,
+  createPreviewRenderer,
+  DefaultRenderer,
   deriveRenderVariant,
   loadAndResolveRecipe,
   renderIconSurface,
@@ -18,12 +20,17 @@ import type {
   RendererSession,
   ResolvedRecipe,
 } from '@icon-studio/core';
-import { createIconPreviewRenderer, resolveRecipeFromMemory } from '@icon-studio/core/browser';
+import {
+  createBrowserImageEngine,
+  createIconPreviewRenderer,
+  resolveRecipeFromMemory,
+} from '@icon-studio/core/browser';
 import { Effect } from 'effect';
 import sharp from 'sharp';
 import { beforeAll, describe, expect, it } from 'vite-plus/test';
 
-import { createSurface, findSurfaceInk, placeSurface } from '#renderer/pixel-buffer';
+import { renderIconPng } from '#renderer/icon-renderer';
+import { createSurface, findSurfaceInk, placeSurface, surfaceToPixels } from '#renderer/pixel-buffer';
 
 import { GlyphSvg, RingSvg, writeProject } from './helpers.ts';
 
@@ -363,8 +370,103 @@ describe('renderIconSurface', { timeout: 30_000 }, () => {
 });
 
 describe('Studio material rendering', () => {
-  it('keeps warm preview pixels identical to a fresh render across material, art and appearance edits', async () => {
-    const drawPreview = createIconPreviewRenderer(SharpImageEngine);
+  it('clears recycled preview pixels without overwriting the original image', async () => {
+    const render = createPreviewRenderer(SharpImageEngine, DefaultRenderer);
+    const options = { size: 96, mode: 'default', bare: true, enclosure: 'transparent' } as const;
+    const layer = { src: DiscSvg, liquidGlass: { enabled: false } };
+    const recipe = (x: number): NativeRecipe => ({
+      layers: [{ ...layer, layout: { x, scale: 100 } }],
+    });
+    const first = await render(recipe(0), options);
+    const saved = first.slice();
+    for (const x of [-30, 30, 0]) {
+      const moved = await render(recipe(x), options);
+      const fresh = await createPreviewRenderer({ ...SharpImageEngine }, DefaultRenderer)(recipe(x), options);
+      expect(Buffer.from(moved.buffer).equals(Buffer.from(fresh.buffer))).toBe(true);
+    }
+    expect(first).toEqual(saved);
+  });
+
+  it('matches fresh glass pixels when the worker reuses planes across sizes and concurrent edits', async () => {
+    const render = createPreviewRenderer(createBrowserImageEngine(), DefaultRenderer);
+    const glass = { enabled: true, blur: { enabled: true, value: 55 }, shadow: { enabled: true, value: 60 } };
+    const check = async (x: number, size: number) => {
+      const recipe = discRecipe(glass, [
+        { src: RingSvg, layout: { x, scale: 60 }, liquidGlass: glass },
+        { ...StripesLayer, liquidGlass: { enabled: false } },
+      ]);
+      const options = { size, mode: 'default', bare: false } as const;
+      const bytes = await render(recipe, options);
+      const fresh = await renderIconSurface(recipe, options, SharpImageEngine);
+      expect(Buffer.from(bytes).equals(Buffer.from(surfaceToPixels(fresh).data))).toBe(true);
+    };
+    await check(-19, 192);
+    await check(12, 192);
+    await Promise.all([check(11, 257), check(20, 96)]);
+    await check(-19, 192);
+  });
+
+  it('reuses stationary artwork during glass slider edits in the worker preview', async () => {
+    const engine = createBrowserImageEngine();
+    let draws = 0;
+    const render = createPreviewRenderer(
+      {
+        ...engine,
+        async rasterizeSvg(svg, width, height) {
+          if (width === options.size) {
+            draws++;
+          }
+          return engine.rasterizeSvg(svg, width, height);
+        },
+      },
+      DefaultRenderer,
+    );
+    // Rotation forces a rasterization on every miss, bypassing base image reuse.
+    // The standard 448 CSS pixel artboard on a 2× display.
+    const options = { size: 896, mode: 'default', bare: true, enclosure: 'transparent' } as const;
+    const layer = { src: RingSvg, layout: { rotation: 17 } };
+    const recipe = (intensity: number): NativeRecipe => ({
+      layers: [
+        {
+          ...layer,
+          liquidGlass: { enabled: true, specular: true, specularIntensity: intensity },
+        },
+      ],
+    });
+    const first = await render(recipe(0), options);
+    // The sidebar and variant switcher request thumbnails on the same worker.
+    await render(recipe(0), { ...options, size: 128 });
+    await render(recipe(100), { ...options, size: 64 });
+    const second = await render(recipe(100), options);
+    expect(draws).toBe(1);
+    expect(Buffer.from(first).equals(Buffer.from(second))).toBe(false);
+    const fresh = await renderIconSurface(recipe(100), options, engine);
+    expect(Buffer.from(second).equals(Buffer.from(surfaceToPixels(fresh).data))).toBe(true);
+  });
+
+  it('keeps returned frames independent while recycling glass and shadow planes', async () => {
+    const draw = createIconPreviewRenderer(createBrowserImageEngine());
+    const glass = { enabled: true, shadow: { enabled: true, value: 50 } };
+    const options = { size: 512, mode: 'default', bare: false } as const;
+    const recipe = (x: number) => discRecipe(glass, [{ src: RingSvg, layout: { x, scale: 65 }, liquidGlass: glass }]);
+    const first = await draw(recipe(0), options);
+    const saved = first.data.slice();
+    // Move the lower layer to both sides so stale pixels are visible after eviction.
+    for (const x of [-20, 16, -8, 12]) {
+      await draw(recipe(x), options);
+    }
+    await Promise.all(
+      [-14, 9].map(async (x) => {
+        const frame = await draw(recipe(x), options);
+        const fresh = await renderIconSurface(recipe(x), options, SharpImageEngine);
+        expect(Buffer.from(frame.data.buffer).equals(Buffer.from(fresh.data.buffer))).toBe(true);
+      }),
+    );
+    expect(Buffer.from(first.data.buffer).equals(Buffer.from(saved.buffer))).toBe(true);
+  });
+
+  it('keeps warm browser preview pixels identical to a fresh Node render across material, art and appearance edits', async () => {
+    const drawPreview = createIconPreviewRenderer(createBrowserImageEngine());
     const material: GlassSpec = {
       enabled: true,
       refraction: { enabled: true },
@@ -390,6 +492,110 @@ describe('Studio material rendering', () => {
       expect(Buffer.from(frame.data.buffer).equals(Buffer.from(fresh.data.buffer))).toBe(true);
     }
   });
+});
+
+it(
+  'reuses the untouched PNG underlay and invalidates it on a paint or background edit',
+  { timeout: 30_000 },
+  async () => {
+    let draws = 0;
+    const engine: typeof SharpImageEngine = {
+      ...SharpImageEngine,
+      rasterizeSvg: async (svg, width, height) => {
+        draws++;
+        return SharpImageEngine.rasterizeSvg(svg, width, height);
+      },
+    };
+    // Rotation bypasses the base image cache, so each changed underlay requires one draw.
+    const bottom = { src: RingSvg, layout: { rotation: 15, scale: 70 }, liquidGlass: { enabled: false } };
+    const top = { src: DiscSvg, layout: { rotation: 20, scale: 45 }, liquidGlass: { enabled: false } };
+    const options = { size: 96, mode: 'default', bare: true, enclosure: 'transparent' } as const;
+    const first = await renderIconPng({ layers: [top, bottom] }, options, engine);
+    expect(draws).toBe(2);
+    const moved = { ...top, layout: { ...top.layout, x: 25 } };
+    const second = await renderIconPng({ layers: [moved, bottom] }, options, engine);
+    expect(draws).toBe(3);
+    expect(second).not.toEqual(first);
+    const changed = { layers: [moved, { ...bottom, opacity: 40 }] };
+    const third = await renderIconPng(changed, options, engine);
+    expect(draws).toBe(5);
+    expect(third).not.toEqual(second);
+    expect(third).toEqual(await renderIconPng(changed, options, { ...SharpImageEngine }));
+    const withPlate: NativeRecipe = { ...changed, background: { colors: ['#ff0000', '#000000'] } };
+    await renderIconPng(withPlate, { ...options, bare: false, enclosure: 'square', flat: true }, engine);
+    expect(draws).toBeGreaterThanOrEqual(7);
+  },
+);
+
+it('shares only the drawing beneath the enclosure when the plate covers every pixel', { timeout: 30_000 }, async () => {
+  let draws = 0;
+  const engine: typeof SharpImageEngine = {
+    ...SharpImageEngine,
+    rasterizeSvg: async (svg, w, h) => {
+      draws++;
+      return SharpImageEngine.rasterizeSvg(svg, w, h);
+    },
+  };
+  const recipe: NativeRecipe = {
+    layers: [
+      { src: DiscSvg, layout: { rotation: 10, scale: 70 }, liquidGlass: { enabled: false } },
+      { src: StripesSvg, layout: { scale: 100 }, liquidGlass: { enabled: false } },
+    ],
+  };
+  const squircle = { size: 128, mode: 'default', bare: false, enclosure: 'squircle' } as const;
+  const square = { ...squircle, bare: true, enclosure: 'square' } as const;
+  const rounded = await renderIconPng(recipe, squircle, engine);
+  const firstDraws = draws;
+  const full = await renderIconPng(recipe, square, engine);
+  expect(draws).toBe(firstDraws);
+  expect(full).not.toEqual(rounded);
+  expect(full).toEqual(await renderIconPng(recipe, square, { ...SharpImageEngine }));
+  expect(await renderIconPng(recipe, squircle, engine)).toEqual(rounded);
+
+  // A square master with changed foreground can reuse the plate. Its rounded
+  // counterpart can then reuse the whole drawing, including the new foreground.
+  const moved = {
+    ...recipe,
+    layers: recipe.layers?.map((layer, index) =>
+      index === 0 ? { ...layer, layout: { rotation: 20, scale: 70 } } : layer,
+    ),
+  };
+  await renderIconPng(moved, square, engine);
+  const movedDraws = draws;
+  expect(movedDraws).toBeGreaterThan(firstDraws);
+  const movedRounded = await renderIconPng(moved, squircle, engine);
+  expect(draws).toBe(movedDraws);
+  expect(movedRounded).toEqual(await renderIconPng(moved, squircle, { ...SharpImageEngine }));
+
+  const translucent = {
+    ...recipe,
+    layers: recipe.layers?.map((layer, index) => (index === 1 ? { ...layer, opacity: 75 } : layer)),
+  };
+  await renderIconPng(translucent, squircle, engine);
+  const bare = await renderIconPng(translucent, square, engine);
+  expect(bare).toEqual(await renderIconPng(translucent, square, { ...SharpImageEngine }));
+});
+
+it('masks group shadows in the export workspace without changing sibling pixels', { timeout: 30_000 }, async () => {
+  const glass = { enabled: true, shadow: { enabled: true, value: 85 } };
+  const recipe: NativeRecipe = {
+    layers: [
+      {
+        type: 'group',
+        opacity: 85,
+        layers: [
+          { src: DiscSvg, layout: { x: 12, scale: 65 }, liquidGlass: glass },
+          { src: RingSvg, layout: { x: -15, scale: 90 }, liquidGlass: glass },
+          { src: DiscSvg, visible: false },
+        ],
+      },
+    ],
+  };
+  const options = { size: 1024, mode: 'default', bare: false } as const;
+  const original = surfaceToPixels(await renderIconSurface(recipe, options, SharpImageEngine));
+  const png = await renderIconPng(recipe, options, { ...SharpImageEngine });
+  const pixels = await sharp(png).ensureAlpha().raw().toBuffer();
+  expect(pixels.equals(Buffer.from(original.data.buffer))).toBe(true);
 });
 
 describe('large Studio previews', () => {
@@ -427,4 +633,116 @@ describe('large Studio previews', () => {
     expect(bounded.data.some((channel) => channel > 0)).toBe(true);
     expect(bounded.data).toEqual(full.data);
   });
+});
+
+/** A 24-point frame with a notched corner and a square hole, stroked 1 point wide on every edge. */
+const OutlineSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M8 0H24V24H0V8H8V16H16V8H8Z" fill="none" stroke="#000" stroke-width="1"/></svg>`;
+const OutlineSize = 240;
+/** At scale 80, the 24 points span 192 of 240 pixels, 8 pixels per point, starting 24 pixels in. */
+const OutlineEdges = [24, 88, 152, 216] as const;
+
+function outlineRecipe(layout: { readonly scale: number; readonly rotation?: number }): NativeRecipe {
+  return {
+    name: 'Outline',
+    background: { colors: ['#ffffff', '#ffffff'] },
+    layers: [{ name: 'Outline', src: OutlineSvg, layout, liquidGlass: { enabled: false } }],
+  };
+}
+
+/** Summed alpha across each edge of the outline, read along a line through the hole: 8 for a full stroke. */
+function strokeCoverage(surface: { readonly data: Float32Array; readonly width: number }, vertical: boolean) {
+  const line = OutlineSize / 2;
+  return OutlineEdges.map((edge) => {
+    let total = 0;
+    for (let offset = -8; offset < 8; offset++) {
+      const [x, y] = vertical ? [line, edge + offset] : [edge + offset, line];
+      total += surface.data[(y * surface.width + x) * 4 + 3] ?? 0;
+    }
+    return total;
+  });
+}
+
+describe('SVG paint overflow', () => {
+  const options = { size: OutlineSize, mode: 'default', bare: true, enclosure: 'transparent' } as const;
+
+  it.each([
+    { name: 'cached base raster', layout: { scale: 80 }, vertical: false },
+    { name: 'rotated raster', layout: { scale: 80, rotation: 90 }, vertical: true },
+  ])('draws outside strokes as wide as inside strokes from the $name', async ({ layout, vertical }) => {
+    const surface = await renderIconSurface(outlineRecipe(layout), options, SharpImageEngine);
+    for (const coverage of strokeCoverage(surface, vertical)) {
+      expect(coverage).toBeCloseTo(8, 0);
+    }
+  });
+
+  it('matches a fresh render in warm previews', async () => {
+    const draw = createIconPreviewRenderer(SharpImageEngine);
+    for (const layout of [{ scale: 80 }, { scale: 60 }, { scale: 80, rotation: 90 }, { scale: 80 }]) {
+      const recipe = outlineRecipe(layout);
+      const frame = await draw(recipe, options);
+      const fresh = await renderIconSurface(recipe, options, SharpImageEngine);
+      expect(Buffer.from(frame.data.buffer).equals(Buffer.from(fresh.data.buffer))).toBe(true);
+    }
+  });
+});
+
+it('shares a solid backdrop across enclosures only when the explicit plate matches', async () => {
+  let draws = 0;
+  const engine: typeof SharpImageEngine = {
+    ...SharpImageEngine,
+    rasterizeSvg: async (svg, w, h) => {
+      if (svg.includes('rotate(10 ')) {
+        draws++;
+      }
+      return SharpImageEngine.rasterizeSvg(svg, w, h);
+    },
+  };
+  const top = { src: DiscSvg, layout: { rotation: 10, scale: 70 }, liquidGlass: { enabled: false } };
+  const implicit: NativeRecipe = { background: { colors: ['#ff8800', '#ff8800'] }, layers: [top] };
+  const explicit = (color: string): NativeRecipe => ({
+    ...implicit,
+    layers: [
+      top,
+      {
+        src: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16" fill="${color}"/></svg>`,
+        liquidGlass: { enabled: false },
+        layout: { scale: 100 },
+      },
+    ],
+  });
+  const rounded = { size: 64, mode: 'default', bare: false, enclosure: 'squircle' } as const;
+  const square = { ...rounded, bare: true, enclosure: 'square' } as const;
+  await renderIconPng(implicit, rounded, engine);
+  expect(draws).toBe(1);
+  const matching = await renderIconPng(explicit('#ff8800'), square, engine);
+  expect(draws).toBe(1);
+  expect(matching).toEqual(await renderIconPng(explicit('#ff8800'), square, { ...SharpImageEngine }));
+  const changed = await renderIconPng(explicit('#ff8700'), square, engine);
+  expect(draws).toBe(2);
+  expect(changed).not.toEqual(matching);
+});
+
+it('isolates in-place glass buffers across overlapping exports and later reuse', { timeout: 30_000 }, async () => {
+  const engine = { ...SharpImageEngine };
+  const options = { size: 128, mode: 'default', bare: false, enclosure: 'squircle' } as const;
+  const glass = {
+    refraction: { enabled: true },
+    blur: { enabled: true, value: 36 },
+    shadow: { enabled: true, value: 55 },
+  };
+  const first = discRecipe(glass, [{ ...StripesLayer, liquidGlass: { enabled: false } }]);
+  const second = discRecipe({ ...glass, specular: 'inside' });
+  // A normal surface keeps the original artwork separate from the shaded output.
+  const expected = async (recipe: NativeRecipe) => {
+    const frame = await renderIconSurface(recipe, { ...options, size: 1024 }, engine);
+    return engine.encodeRender(surfaceToPixels(frame), options.size);
+  };
+  const referenceA = await expected(first);
+  const referenceB = await expected(second);
+  const draw = (recipe: NativeRecipe) => renderIconPng(recipe, options, engine);
+  await draw(second);
+  const [a, b] = await Promise.all([draw(first), draw(second)]);
+  expect(a).toEqual(referenceA);
+  expect(b).toEqual(referenceB);
+  expect(await draw(first)).toEqual(referenceA);
 });

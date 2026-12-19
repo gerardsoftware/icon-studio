@@ -1,0 +1,11 @@
+diff --git a/dist/canvaskit.js b/dist/canvaskit.js
+index 3d589cd75e86633ed1444628f549b84c22265e06..ec7e51715c268884c3596da3e1907d2f3c16a26d 100644
+--- a/dist/canvaskit.js
++++ b/dist/canvaskit.js
+@@ -8,2 +8,6 @@ async function(moduleArg = {}) {
+ var u=moduleArg,fa,ia,ka=new Promise((a,b)=>{fa=a;ia=b}),oa="object"==typeof window,pa="undefined"!=typeof WorkerGlobalScope,qa="object"==typeof process&&"object"==typeof process.versions&&"string"==typeof process.versions.node&&"renderer"!=process.type;if(qa){const {createRequire:a}=await import("module");var require=a(import.meta.url)}
++// A failed streaming load rejects both the internal ready promise and the
++// async initializer before the latter can return it. Observe the duplicate
++// rejection here. Callers still receive the original initialization failure.
++ka.catch(() => {});
+ (function(a){a.Qd=a.Qd||[];a.Qd.push(function(){a.MakeSWCanvasSurface=function(b){var e=b,f="undefined"!==typeof OffscreenCanvas&&e instanceof OffscreenCanvas;if(!("undefined"!==typeof HTMLCanvasElement&&e instanceof HTMLCanvasElement||f||(e=document.getElementById(b),e)))throw"Canvas with id "+b+" was not found";if(b=a.MakeSurface(e.width,e.height))b.Jd=e;return b};a.MakeCanvasSurface||(a.MakeCanvasSurface=a.MakeSWCanvasSurface);a.MakeSurface=function(b,e){var f={width:b,height:e,colorType:a.ColorType.RGBA_8888,

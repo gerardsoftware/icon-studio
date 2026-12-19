@@ -4,6 +4,7 @@ import type { Dispatch } from 'react';
 
 import { Button } from '#components/ui/button';
 import { Segmented } from '#components/controls';
+import { PencilCanvas } from '#components/pencil-canvas';
 import { VariantArtwork, variantList, MonoPreview, MonoIcon, useMonoMask } from '#components/variant-settings';
 import type { PreviewResult } from '#engine/protocol';
 import { cn } from '#lib/utils';
@@ -17,6 +18,7 @@ interface Project {
   readonly check: RecipeCheck | null;
 }
 
+/** The worker's frame, presented through OpenPencil's CanvasKit surface. */
 export function PreviewCanvas({
   result,
   className,
@@ -26,12 +28,7 @@ export function PreviewCanvas({
   className: string;
   label?: string;
 }) {
-  const { rgba, size } = result;
-  const ref = useRef<HTMLCanvasElement>(null);
-  useLayoutEffect(() => {
-    ref.current?.getContext('2d')?.putImageData(new ImageData(rgba, size, size), 0, 0);
-  }, [rgba, size]);
-  return <canvas ref={ref} width={size} height={size} role="img" aria-label={label} className={className} />;
+  return <PencilCanvas result={result} className={className} label={label} />;
 }
 
 export function CompareDesigns({

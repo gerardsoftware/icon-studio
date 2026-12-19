@@ -267,7 +267,7 @@ export const inspectPng = Effect.fn('inspectPng')(function* (
 });
 
 /** Composites straight RGBA over `background` and drops the alpha channel. */
-function flattenToRgb(rgba: Uint8Array | Uint8ClampedArray, background: Rgb) {
+export function flattenToRgb(rgba: Uint8Array | Uint8ClampedArray, background: Rgb) {
   const rgb = new Uint8Array((rgba.length / 4) * 3);
   for (let source = 0, target = 0; source < rgba.length; source += 4, target += 3) {
     const alpha = (rgba[source + 3] ?? 0) / 255;

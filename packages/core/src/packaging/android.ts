@@ -65,56 +65,43 @@ export const packageAndroid = Effect.fn('packageAndroid')(function* (
 
   const monochrome = getAndroidMonochrome(ctx.resolved);
 
-  const files = yield* Effect.forEach(AndroidDensities, (density) =>
-    Effect.gen(function* () {
-      const dir = `${ResDir}/mipmap-${density.name}`;
-      const legacyPng = yield* ctx.images.downsamplePng(legacy, density.legacy, { alpha: 'opaque' });
-      const roundBase = yield* ctx.images.downsamplePng(legacy, density.legacy, { alpha: 'preserve' });
-      const densityFiles: Array<PackagedFile> = [
-        createPngFile(
-          `${dir}/ic_launcher_background.png`,
-          'android',
-          yield* ctx.images.downsamplePng(background, density.adaptive, { alpha: 'opaque' }),
-          density.adaptive,
-          'opaque',
-        ),
-        createPngFile(
-          `${dir}/ic_launcher_foreground.png`,
-          'android',
-          yield* ctx.images.downsamplePng(foreground, density.adaptive, { alpha: 'preserve' }),
-          density.adaptive,
-          'preserve',
-        ),
-        createPngFile(`${dir}/ic_launcher.png`, 'android', legacyPng, density.legacy, 'opaque'),
-        createPngFile(
-          `${dir}/ic_launcher_round.png`,
-          'android',
-          yield* ctx.images.applyCircleMask(roundBase, density.legacy),
-          density.legacy,
-          'preserve',
-        ),
-      ];
-      if (monochrome.svg !== null) {
-        densityFiles.push(
-          createPngFile(
-            `${dir}/ic_launcher_monochrome.png`,
-            'android',
-            yield* ctx.images.renderSvgToPng(monochrome.svg, density.adaptive, {
-              alpha: 'preserve',
-              scale: monochrome.scale,
-            }),
-            density.adaptive,
-            'preserve',
-          ),
-        );
-      }
-      return densityFiles;
-    }),
-  );
+  // Finish each master across all densities before decoding the next one.
+  // Keep the manifest in density order.
+  const buckets = AndroidDensities.map((density) => ({
+    dir: `${ResDir}/mipmap-${density.name}`,
+    density,
+    files: new Array<PackagedFile>(),
+  }));
+  for (const { dir, density, files } of buckets) {
+    const png = yield* ctx.images.downsamplePng(background, density.adaptive, { alpha: 'opaque' });
+    files.push(createPngFile(`${dir}/ic_launcher_background.png`, 'android', png, density.adaptive, 'opaque'));
+  }
+  for (const { dir, density, files } of buckets) {
+    const png = yield* ctx.images.downsamplePng(foreground, density.adaptive, { alpha: 'preserve' });
+    files.push(createPngFile(`${dir}/ic_launcher_foreground.png`, 'android', png, density.adaptive, 'preserve'));
+  }
+  for (const { dir, density, files } of buckets) {
+    const png = yield* ctx.images.downsamplePng(legacy, density.legacy, { alpha: 'opaque' });
+    const roundBase = yield* ctx.images.downsamplePng(legacy, density.legacy, { alpha: 'preserve' });
+    const round = yield* ctx.images.applyCircleMask(roundBase, density.legacy);
+    files.push(
+      createPngFile(`${dir}/ic_launcher.png`, 'android', png, density.legacy, 'opaque'),
+      createPngFile(`${dir}/ic_launcher_round.png`, 'android', round, density.legacy, 'preserve'),
+    );
+  }
+  if (monochrome.svg !== null) {
+    for (const { dir, density, files } of buckets) {
+      const png = yield* ctx.images.renderSvgToPng(monochrome.svg, density.adaptive, {
+        alpha: 'preserve',
+        scale: monochrome.scale,
+      });
+      files.push(createPngFile(`${dir}/ic_launcher_monochrome.png`, 'android', png, density.adaptive, 'preserve'));
+    }
+  }
 
   const xml = createAdaptiveIconXml(monochrome.svg !== null);
   const allFiles = [
-    ...files.flat(),
+    ...buckets.flatMap(({ files }) => files),
     createTextFile(`${AnyDpiDir}/ic_launcher.xml`, 'android', 'xml', xml),
     createTextFile(`${AnyDpiDir}/ic_launcher_round.xml`, 'android', 'xml', xml),
   ];

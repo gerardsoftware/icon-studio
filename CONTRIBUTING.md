@@ -54,6 +54,8 @@ Use the [minimal example](examples/minimal/icon.json) to check a single SVG laye
 3. Open the URL from `pnpm exec localtree status`. The browser starts the render worker automatically.
 4. When you finish, run `pnpm exec localtree stop` only for a session you started.
 
+The editor and CLI use OpenPencil and Skia for artwork. The editor loads CanvasKit in a worker on the first render. When deploying the editor, serve the generated `.wasm` assets with the JavaScript chunks. If previews fail to load, check that those requests return WebAssembly with the `application/wasm` content type. Software Skia works without WebGL.
+
 For a foreground session, run `pnpm dev:web`. Press Ctrl+C to stop it.
 
 The [web editor](docs/editor.md) saves projects in IndexedDB. Each browser profile and origin has its own project library. The standalone server (`pnpm --filter @icon-studio/web dev` on port 12704) uses a different origin from Localtree.

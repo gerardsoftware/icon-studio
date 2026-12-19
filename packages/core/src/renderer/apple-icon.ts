@@ -14,7 +14,9 @@ import type { TargetPlan } from '#recipe/target';
 import { rasterizeImage } from './icon-renderer.ts';
 import { gradientLine } from './gradient.ts';
 import type { LinearGradient } from './gradient.ts';
-import { createSurface, fillLinearGradient, parseColor } from './pixel-buffer.ts';
+import { loadSkia } from './skia.ts';
+import { fillLinearGradient } from './skia-composite.ts';
+import { createSurface, parseColor } from './pixel-buffer.ts';
 
 /** Xcode needs version 27 for `.icon` files that use refractivity or specular location. */
 export type XcodeCompatibility = 'xcode-26+' | 'xcode-27+';
@@ -189,6 +191,7 @@ export async function renderAppleIconBundle(engine: ImageEngine, resolved: Resol
           rotation,
         );
         if (paint) {
+          await loadSkia();
           const gradient = createSurface(size);
           const edge = (size - CanvasPoints) / 2;
           fillLinearGradient(gradient, paint, { x: edge, y: edge, width: CanvasPoints, height: CanvasPoints });
@@ -314,9 +317,10 @@ function exportAppleDesign(
       const bytes = new TextEncoder().encode(squircleVector(rotation, rotatedSize(rotation), paint));
       return { file: allocateFile(name, 'svg', bytes), fit: 1 };
     }
-    if ((rotation || paint) && asset) {
+    if (asset && (rotation || paint || (asset.kind === 'svg' && asset.vector))) {
       if (asset.kind === 'svg') {
-        const bytes = new TextEncoder().encode(rotatedVector(asset.svg, rotation, rotatedSize(rotation), paint));
+        const size = Math.ceil(rotatedSize(rotation) * (1 + 2 * (asset.vector?.padding ?? 0)));
+        const bytes = new TextEncoder().encode(rotatedVector(asset.svg, rotation, size, paint, asset.vector));
         return { file: allocateFile(name, 'svg', bytes), fit: 1 };
       }
       const bytes = bitmaps?.get(layer);

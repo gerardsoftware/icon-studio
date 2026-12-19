@@ -1,6 +1,5 @@
-// The seam between icon rendering and the platform that draws pixels. The renderer only needs a `Rasterizer`;
-// packagers need a full `ImageEngine`. Node uses sharp (`SharpImageEngine`); browsers and workers use
-// `createPixelImageEngine` over a canvas rasterizer, so no runtime-specific module reaches the shared pipeline.
+// The built-in engines draw artwork with OpenPencil and Skia. The host supplies PNG
+// encoding and resampling through the same interface as custom renderers.
 
 import { Effect } from 'effect';
 
@@ -19,11 +18,6 @@ export interface Rasterizer {
   readonly rasterizeSvg: (svg: string, width: number, height: number) => Promise<PixelBuffer>;
   /** The natural size of an SVG, PNG or JPEG, or 0 × 0 when it has none. */
   readonly measureImage: (bytes: Uint8Array, mimeType: string) => Promise<ImageSize>;
-  /**
-   * True when every `rasterizeSvg` result transfers exclusive ownership of its `PixelBuffer.data` buffer to the
-   * caller (never reused or cached). Enables zero-copy `postMessage` transfer in `serveRasterizer`.
-   */
-  readonly ownsBuffer?: boolean;
 }
 
 export interface DownsampleOptions {
