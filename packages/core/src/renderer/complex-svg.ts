@@ -184,8 +184,10 @@ function drawDocument(ck: CanvasKit, target: Canvas, svg: string, viewport: Size
       let bounds = path ? pathBox(path) : { x: 0, y: 0, ...size };
       const clip = a['clip-path'] && a['clip-path'] !== 'none' ? resolve(a['clip-path'], 'clipPath') : undefined;
       const mask = a.mask && a.mask !== 'none' ? resolve(a.mask, 'mask') : undefined;
+      const filter = a.filter && a.filter !== 'none' ? resolve(a.filter, 'filter') : undefined;
+      const deferredFilter = !path && filter?.attrs.filterUnits !== 'userSpaceOnUse' ? filter : undefined;
       const blend = a['mix-blend-mode'] ?? 'normal';
-      if (mask || clip || a.opacity || blend !== 'normal' || a.isolation === 'isolate') {
+      if (mask || clip || deferredFilter || a.opacity || blend !== 'normal' || a.isolation === 'isolate') {
         const paint = keep(new ck.Paint());
         paint.setAlphaf(length(a.opacity, 1, 1));
         const mode = new Map([
@@ -214,8 +216,7 @@ function drawDocument(ck: CanvasKit, target: Canvas, svg: string, viewport: Size
         canvas.saveLayer(paint);
       }
       const beforeFilter = canvas.getSaveCount();
-      if (a.filter && a.filter !== 'none') {
-        const filter = resolve(a.filter, 'filter');
+      if (filter) {
         const paint = keep(new ck.Paint());
         paint.setImageFilter(
           createFilter(ck, filter, keep, walk.output, size, (backdrop, href) => {
@@ -223,12 +224,15 @@ function drawDocument(ck: CanvasKit, target: Canvas, svg: string, viewport: Size
           }),
         );
         canvas.save();
-        clipRegion(ck, canvas, filter, size, bounds);
+        if (!deferredFilter) {
+          clipRegion(ck, canvas, filter, size, bounds);
+        }
         canvas.saveLayer(paint);
       }
-      // Object-relative masks need the combined geometry in this group's own coordinates.
+      // Object-relative masks and filters need the combined geometry in this group's own coordinates.
       // Collect paths during traversal rather than expanding use references a second time.
       const needsBounds =
+        deferredFilter ||
         clip?.attrs.clipPathUnits === 'objectBoundingBox' ||
         (mask && (mask.attrs.maskContentUnits === 'objectBoundingBox' || mask.attrs.maskUnits !== 'userSpaceOnUse'));
       const inverse = !path && needsBounds ? ck.Matrix.invert(canvas.getTotalMatrix()) : null;
@@ -276,6 +280,13 @@ function drawDocument(ck: CanvasKit, target: Canvas, svg: string, viewport: Size
       if (outline) {
         bounds = pathBox(keep(outline.detach()));
       }
+      if (deferredFilter) {
+        // The isolated layer now contains the filtered result and its geometry is known.
+        canvas.save();
+        clipRegion(ck, canvas, deferredFilter, size, bounds, ck.ClipOp.Difference);
+        canvas.clear(ck.TRANSPARENT);
+        canvas.restore();
+      }
       // Composite the whole mask once, so overlapping children share coverage.
       for (const stencil of [clip, mask]) {
         if (!stencil) {
@@ -314,7 +325,7 @@ function pathBox(path: Path) {
   return { x, y, width: right - x, height: bottom - y };
 }
 
-function clipRegion(ck: CanvasKit, canvas: Canvas, node: Drawing, size: Size, bounds: Box) {
+function clipRegion(ck: CanvasKit, canvas: Canvas, node: Drawing, size: Size, bounds: Box, op = ck.ClipOp.Intersect) {
   const a = node.attrs;
   const user = (node.name === 'mask' ? a.maskUnits : a.filterUnits) === 'userSpaceOnUse';
   const { x, y, width, height } = user ? { x: 0, y: 0, ...size } : bounds;
@@ -327,7 +338,7 @@ function clipRegion(ck: CanvasKit, canvas: Canvas, node: Drawing, size: Size, bo
       length(a.width ?? '120%', user ? width : 1) * unitX,
       length(a.height ?? '120%', user ? height : 1) * unitY,
     ),
-    ck.ClipOp.Intersect,
+    op,
     true,
   );
 }

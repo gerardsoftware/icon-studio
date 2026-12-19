@@ -90,3 +90,18 @@ it('resolves object-relative alpha masks against transformed group contents', as
   expect(pixel(24)[3]).toBe(255);
   expect(pixel(32)[3]).toBe(0);
 });
+
+it('clips filtered groups and use instances relative to their artwork without clearing the backdrop', async () => {
+  const pixel = await render(`<filter id="half" x="0" width="50%"><feOffset dx="0"/></filter>
+    <defs><rect id="tile" width="16" height="10" fill="red"/></defs>
+    <rect width="40" height="20" fill="blue"/>
+    <g filter="url(#half)" fill="red">
+      <rect transform="translate(20 0)" width="8" height="10"/>
+      <rect x="28" width="8" height="10"/>
+    </g>
+    <use href="#tile" x="20" y="10" filter="url(#half)"/>`);
+  for (const y of [5, 15]) {
+    expect(pixel(27, y)).toEqual([255, 0, 0, 255]);
+    expect(pixel(28, y)).toEqual([0, 0, 255, 255]);
+  }
+});
