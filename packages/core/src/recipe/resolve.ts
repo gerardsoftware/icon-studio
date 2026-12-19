@@ -18,8 +18,9 @@ import type {
   NativeRecipe,
   TargetName,
 } from './schema.ts';
-import { composeGlassSvg, synthesizeBackgroundSvg, validateSvg } from './svg.ts';
-import type { ValidatedSvg } from './svg.ts';
+import { prepareVector } from '#renderer/open-pencil';
+import { composeGlassSvg, ensureSvgDimensions, synthesizeBackgroundSvg, validateSvg } from './svg.ts';
+import type { ValidatedSvg, VectorArtwork } from './svg.ts';
 import { compileDocument, isDocument, parseRecipeDocument } from './document.ts';
 import { IconDocumentSchema } from './document-schema.ts';
 import { selectTargetDesign, selectVariant, selectDarkDesign } from './variants.ts';
@@ -35,6 +36,8 @@ export type LayerAsset =
   | {
       readonly kind: 'svg';
       readonly svg: ValidatedSvg;
+      /** Rendering copy only. Original dimensions and markup still drive layout and recipe edits. */
+      readonly vector?: VectorArtwork;
       readonly defaultScale: number;
     }
   | {
@@ -417,22 +420,29 @@ function renderLayersWithGlass(resolved: ResolvedRecipe, plan: TargetPlan) {
   for (const [start, { name, members, first, sameLayout }] of [...groups].sort(([a], [b]) => b - a)) {
     // Keep common transforms outside the SVG so dragging a folder can reuse its cached raster.
     const visible = members.filter((layer) => layer.visible !== false);
+    // A full-bleed intermediate SVG clips strokes before the common transform can shrink them.
+    const liftLayout =
+      sameLayout &&
+      !members.some((layer, i) => {
+        const asset = resolved.layerAssets['layers.' + (start + i)];
+        return layer.visible !== false && asset?.kind === 'svg' && asset.vector?.padding;
+      });
     const box = first.layout;
     const paint = canonicalJson(first.fill ?? {});
     // A gradient uses each layer's own canvas, so it can only be lifted through a shared transform.
     const sameFill =
-      (sameLayout || first.fill?.type !== 'gradient') &&
+      (liftLayout || first.fill?.type !== 'gradient') &&
       visible.every((layer) => canonicalJson(layer.fill ?? {}) === paint);
     const canvas = { scale: 100, x: 0, y: 0 };
     const shapes = members.map((layer) => ({
       ...layer,
-      layout: sameLayout ? canvas : layer.layout,
+      layout: liftLayout ? canvas : layer.layout,
       fill: sameFill ? undefined : layer.fill,
     }));
     layers.splice(start, members.length, {
       name,
       src: composeGlassSvg(shapes, resolved, start),
-      layout: sameLayout ? box : canvas,
+      layout: liftLayout ? box : canvas,
       liquidGlass: first.liquidGlass,
       fill: sameFill ? first.fill : undefined,
     });
@@ -531,9 +541,20 @@ function createLoader(source: RecipeSource, files: Record<string, string>) {
     if (isSvg) {
       const svg = yield* loadSvg(input, field);
       const { width, height } = svg.naturalSize;
+      const sourceSvg = ensureSvgDimensions(svg.content);
+      const prepared = yield* Effect.promise(() => prepareVector(sourceSvg));
+      const vector =
+        prepared.svg === sourceSvg
+          ? undefined
+          : { svg: yield* validateSvg(prepared.svg, field), padding: prepared.padding };
       return {
         src: kind === 'data' ? input : svg.content,
-        asset: { kind: 'svg', svg, defaultScale: getDefaultScale(width, height, UnknownSvgScale) },
+        asset: {
+          kind: 'svg',
+          svg,
+          ...(vector && { vector }),
+          defaultScale: getDefaultScale(width, height, UnknownSvgScale),
+        },
       };
     }
 

@@ -1,10 +1,8 @@
-// Pixel operations for the glass renderer: surfaces, colors, Canvas 2D compositing, blur and signed distance
+// Pixel operations for the glass renderer: surfaces, colors, blur and signed distance
 // fields. Follows Liquid Composer 2.1.0 (`src/engine`), MIT License, Copyright (c) 2026 Eddu
 // (see THIRD_PARTY_NOTICES.md). Pixel loops index typed arrays directly for speed.
 
-import type { BlendMode } from '#recipe/schema';
-import { gradientLine } from './gradient.ts';
-import type { LinearGradient } from './gradient.ts';
+import { blurChannels, filterWorkspace } from './filter-kernels.ts';
 
 /** Straight (not premultiplied) 8-bit RGBA, row-major, y down. */
 export interface PixelBuffer {
@@ -43,28 +41,35 @@ export function createSurface(width: number, height: number = width): Surface {
   return { width, height, data: new Float32Array(width * height * 4) };
 }
 
+const ByteToFloat = Float32Array.from({ length: 256 }, (_, value) => value * (1 / 255));
+const IsLittleEndian = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+
 export function cloneSurface(surface: Surface): Surface {
-  return { width: surface.width, height: surface.height, data: surface.data.slice() };
+  return { width: surface.width, height: surface.height, data: new Float32Array(surface.data) };
 }
 
 export function getFullRect(surface: Surface): PixelRect {
   return { x0: 0, y0: 0, x1: surface.width, y1: surface.height };
 }
 
-export function surfaceFromPixels(pixels: PixelBuffer): Surface {
-  const surface = createSurface(pixels.width, pixels.height);
+/** An optional destination must match the source dimensions and start transparent. */
+export function surfaceFromPixels(
+  pixels: PixelBuffer,
+  surface: Surface = createSurface(pixels.width, pixels.height),
+): Surface {
   const source = pixels.data;
   const target = surface.data;
+  const len = Math.min(source.length, target.length);
   const inv255 = 1 / 255;
-  for (let index = 0; index < target.length; index += 4) {
+  for (let index = 0; index < len; index += 4) {
     const aByte = source[index + 3] ?? 0;
     if (aByte === 0) {
       continue;
     }
     if (aByte === 255) {
-      target[index] = (source[index] ?? 0) * inv255;
-      target[index + 1] = (source[index + 1] ?? 0) * inv255;
-      target[index + 2] = (source[index + 2] ?? 0) * inv255;
+      target[index] = ByteToFloat[source[index] ?? 0] ?? 0;
+      target[index + 1] = ByteToFloat[source[index + 1] ?? 0] ?? 0;
+      target[index + 2] = ByteToFloat[source[index + 2] ?? 0] ?? 0;
       target[index + 3] = 1;
       continue;
     }
@@ -79,19 +84,62 @@ export function surfaceFromPixels(pixels: PixelBuffer): Surface {
 }
 
 export function findSurfaceInk(surface: Surface): PixelRect {
-  let x0 = surface.width;
-  let y0 = surface.height;
-  let x1 = 0;
-  let y1 = 0;
-  for (let y = 0; y < surface.height; y++) {
-    const row = y * surface.width;
-    for (let x = 0; x < surface.width; x++) {
-      if ((surface.data[(row + x) * 4 + 3] ?? 0) > 0) {
-        x0 = Math.min(x0, x);
-        y0 = Math.min(y0, y);
-        x1 = Math.max(x1, x + 1);
-        y1 = Math.max(y1, y + 1);
+  const { width, height, data } = surface;
+  if (width <= 0 || height <= 0) {
+    return { x0: 0, y0: 0, x1: 0, y1: 0 };
+  }
+  const rowStride = width * 4;
+  let y0 = height;
+  for (let y = 0; y < height; y++) {
+    const start = y * rowStride + 3;
+    const end = start + rowStride;
+    for (let i = start; i < end; i += 4) {
+      if ((data[i] ?? 0) > 0) {
+        y0 = y;
+        break;
       }
+    }
+    if (y0 < height) {
+      break;
+    }
+  }
+  if (y0 === height) {
+    return { x0: 0, y0: 0, x1: 0, y1: 0 };
+  }
+  let y1 = y0 + 1;
+  for (let y = height - 1; y > y0; y--) {
+    const start = y * rowStride + 3;
+    const end = start + rowStride;
+    let found = false;
+    for (let i = start; i < end; i += 4) {
+      if ((data[i] ?? 0) > 0) {
+        found = true;
+        break;
+      }
+    }
+    if (found) {
+      y1 = y + 1;
+      break;
+    }
+  }
+  let x0 = width;
+  let x1 = 0;
+  for (let y = y0; y < y1; y++) {
+    const rowAlpha = y * rowStride + 3;
+    for (let x = 0; x < x0; x++) {
+      if ((data[rowAlpha + x * 4] ?? 0) > 0) {
+        x0 = x;
+        break;
+      }
+    }
+    for (let x = width - 1; x >= x1; x--) {
+      if ((data[rowAlpha + x * 4] ?? 0) > 0) {
+        x1 = x + 1;
+        break;
+      }
+    }
+    if (x0 === 0 && x1 === width) {
+      break;
     }
   }
   return x1 > x0 && y1 > y0 ? { x0, y0, x1, y1 } : { x0: 0, y0: 0, x1: 0, y1: 0 };
@@ -99,8 +147,38 @@ export function findSurfaceInk(surface: Surface): PixelRect {
 
 export function surfaceToPixels(surface: Surface): PixelBuffer {
   const source = surface.data;
-  const data = new Uint8ClampedArray(source.length);
-  for (let index = 0; index < source.length; index += 4) {
+  const len = source.length;
+  const data = new Uint8ClampedArray(len);
+  const pixels = len >>> 2;
+  if (IsLittleEndian) {
+    const out32 = new Uint32Array(data.buffer);
+    for (let p = 0, index = 0; p < pixels; p++, index += 4) {
+      const alpha = source[index + 3] ?? 0;
+      if (!(alpha > 0)) {
+        continue;
+      }
+      if (alpha >= 1) {
+        const r = source[index] ?? 0;
+        const g = source[index + 1] ?? 0;
+        const b = source[index + 2] ?? 0;
+        const ri = r <= 0 ? 0 : r >= 1 ? 255 : (r * 255 + 0.5) | 0;
+        const gi = g <= 0 ? 0 : g >= 1 ? 255 : (g * 255 + 0.5) | 0;
+        const bi = b <= 0 ? 0 : b >= 1 ? 255 : (b * 255 + 0.5) | 0;
+        out32[p] = ri | (gi << 8) | (bi << 16) | (255 << 24);
+        continue;
+      }
+      const r = (source[index] ?? 0) / alpha;
+      const g = (source[index + 1] ?? 0) / alpha;
+      const b = (source[index + 2] ?? 0) / alpha;
+      const ri = r <= 0 ? 0 : r >= 1 ? 255 : Math.round(r * 255);
+      const gi = g <= 0 ? 0 : g >= 1 ? 255 : Math.round(g * 255);
+      const bi = b <= 0 ? 0 : b >= 1 ? 255 : Math.round(b * 255);
+      const ai = (alpha * 255 + 0.5) | 0;
+      out32[p] = ri | (gi << 8) | (bi << 16) | (ai << 24);
+    }
+    return { width: surface.width, height: surface.height, data };
+  }
+  for (let index = 0; index < len; index += 4) {
     const alpha = clamp01(source[index + 3] ?? 0);
     if (alpha <= 0) {
       continue;
@@ -162,445 +240,8 @@ function hslToRgb(hue: number, saturation: number, lightness: number): readonly 
   return [channel(0), channel(8), channel(4)];
 }
 
-// ── Fills ──
-
-export function fillSolid(surface: Surface, color: string) {
-  const [red, green, blue, alpha] = parseColor(color);
-  const data = surface.data;
-  for (let index = 0; index < data.length; index += 4) {
-    data[index] = red * alpha;
-    data[index + 1] = green * alpha;
-    data[index + 2] = blue * alpha;
-    data[index + 3] = alpha;
-  }
-}
-
-/** Project pixel centers onto the gradient in the layer's square canvas. Traverse each row
- * in increasing offset order to find each color interval just once, including hard stops. */
-export function fillLinearGradient(surface: Surface, gradient: LinearGradient, canvas: Placement) {
-  const stops = gradient.stops
-    .map(({ offset, color }) => {
-      const [r, g, b, a] = parseColor(color);
-      return { offset, r: r * a, g: g * a, b: b * a, a };
-    })
-    .toSorted((a, b) => a.offset - b.offset);
-  const first = stops[0];
-  if (!first || !canvas.width) {
-    return;
-  }
-  const { start, stop } = gradientLine(gradient.angle);
-  const dx = stop.x - start.x;
-  const dy = stop.y - start.y;
-  const divisor = canvas.width * (dx * dx + dy * dy);
-  const step = Math.abs(dx) / divisor;
-  const { width, height, data } = surface;
-  const firstX = dx < 0 ? width - 1 : 0;
-  const stride = dx < 0 ? -4 : 4;
-  const xOffset = (firstX + 0.5 - canvas.x - canvas.width / 2) * dx;
-  // Axis-aligned fills only need one interpolated row or column.
-  const columns = dx === 0 ? 1 : width;
-  for (let y = 0; y < height; y++) {
-    if (dy === 0 && y > 0) {
-      data.copyWithin(y * width * 4, 0, width * 4);
-      continue;
-    }
-    const row = 0.5 + (xOffset + (y + 0.5 - canvas.y - canvas.height / 2) * dy) / divisor;
-    let index = (y * width + firstX) * 4;
-    let lower = first;
-    let next = 0;
-    let upper = stops[next];
-    for (let x = 0; x < columns; x++) {
-      const t = row + x * step;
-      while (upper && t >= upper.offset) {
-        lower = upper;
-        upper = stops[++next];
-      }
-      const end = upper ?? lower;
-      const mix = end === lower ? 0 : (t - lower.offset) / (end.offset - lower.offset);
-      data[index] = lower.r + (end.r - lower.r) * mix;
-      data[index + 1] = lower.g + (end.g - lower.g) * mix;
-      data[index + 2] = lower.b + (end.b - lower.b) * mix;
-      data[index + 3] = lower.a + (end.a - lower.a) * mix;
-      index += stride;
-    }
-    if (dx === 0) {
-      const start = index - 4;
-      const end = start + width * 4;
-      for (; index < end; index += 4) {
-        data[index] = data[start] ?? 0;
-        data[index + 1] = data[start + 1] ?? 0;
-        data[index + 2] = data[start + 2] ?? 0;
-        data[index + 3] = data[start + 3] ?? 0;
-      }
-    }
-  }
-}
-
-// ── Compositing ──
-
-/** Canvas 2D `globalCompositeOperation` values the renderer uses, plus every recipe blend mode. */
-export type CompositeOperation =
-  | BlendMode
-  | 'destination-in'
-  | 'destination-out'
-  | 'source-atop'
-  | 'source-in'
-  | 'copy';
-
-type SeparableBlend = (backdrop: number, source: number) => number;
-
-const SeparableBlends: Partial<Record<BlendMode, SeparableBlend>> = {
-  normal: (_backdrop, source) => source,
-  multiply: (backdrop, source) => backdrop * source,
-  screen,
-  overlay: (backdrop, source) => hardLight(source, backdrop),
-  darken: Math.min,
-  lighten: Math.max,
-  'color-dodge': (backdrop, source) => {
-    if (backdrop <= 0) {
-      return 0;
-    }
-    return source >= 1 ? 1 : Math.min(1, backdrop / (1 - source));
-  },
-  'color-burn': (backdrop, source) => {
-    if (backdrop >= 1) {
-      return 1;
-    }
-    return source <= 0 ? 0 : 1 - Math.min(1, (1 - backdrop) / source);
-  },
-  'hard-light': hardLight,
-  'soft-light': (backdrop, source) => {
-    if (source <= 0.5) {
-      return backdrop - (1 - 2 * source) * backdrop * (1 - backdrop);
-    }
-    const lifted = backdrop <= 0.25 ? ((16 * backdrop - 12) * backdrop + 4) * backdrop : Math.sqrt(backdrop);
-    return backdrop + (2 * source - 1) * (lifted - backdrop);
-  },
-  difference: (backdrop, source) => Math.abs(backdrop - source),
-  exclusion: (backdrop, source) => backdrop + source - 2 * backdrop * source,
-};
-
-function screen(backdrop: number, source: number) {
-  return backdrop + source - backdrop * source;
-}
-
-function hardLight(backdrop: number, source: number) {
-  return source <= 0.5 ? backdrop * 2 * source : screen(backdrop, 2 * source - 1);
-}
-
-const NonSeparableModes = ['hue', 'saturation', 'color', 'luminosity'] as const;
-type NonSeparableMode = (typeof NonSeparableModes)[number];
-
-function isNonSeparableMode(operation: string): operation is NonSeparableMode {
-  return NonSeparableModes.some((mode) => mode === operation);
-}
-
 /**
- * Composites `source` over `target` (same size) with a Canvas 2D operation and global alpha. Blend modes use the
- * W3C Compositing formulas with source-over. Optional `rect` restricts work when `source` is transparent outside it.
- */
-export function composite(
-  target: Surface,
-  source: Surface,
-  operation: CompositeOperation,
-  alpha = 1,
-  rect?: PixelRect,
-) {
-  if (alpha <= 0 && operation !== 'copy' && operation !== 'destination-in' && operation !== 'source-in') {
-    return;
-  }
-  const dst = target.data;
-  const src = source.data;
-  const width = target.width;
-  const x0 = rect ? Math.max(0, rect.x0) : 0;
-  const y0 = rect ? Math.max(0, rect.y0) : 0;
-  const x1 = rect ? Math.min(width, rect.x1) : width;
-  const y1 = rect ? Math.min(target.height, rect.y1) : target.height;
-  if (x1 <= x0 || y1 <= y0) {
-    return;
-  }
-  const fullSpan = x0 === 0 && x1 === width;
-
-  if (operation === 'normal') {
-    for (let y = y0; y < y1; y++) {
-      let index = (y * width + x0) * 4;
-      const end = (y * width + x1) * 4;
-      for (; index < end; index += 4) {
-        const as = (src[index + 3] ?? 0) * alpha;
-        if (as <= 0) {
-          continue;
-        }
-        const inv = 1 - as;
-        dst[index] = (src[index] ?? 0) * alpha + (dst[index] ?? 0) * inv;
-        dst[index + 1] = (src[index + 1] ?? 0) * alpha + (dst[index + 1] ?? 0) * inv;
-        dst[index + 2] = (src[index + 2] ?? 0) * alpha + (dst[index + 2] ?? 0) * inv;
-        dst[index + 3] = as + (dst[index + 3] ?? 0) * inv;
-      }
-    }
-    return;
-  }
-
-  if (operation === 'multiply') {
-    for (let y = y0; y < y1; y++) {
-      let index = (y * width + x0) * 4;
-      const end = (y * width + x1) * 4;
-      for (; index < end; index += 4) {
-        const as = (src[index + 3] ?? 0) * alpha;
-        if (as <= 0) {
-          continue;
-        }
-        const ab = dst[index + 3] ?? 0;
-        const invAs = 1 - as;
-        if (ab <= 0) {
-          dst[index] = (src[index] ?? 0) * alpha;
-          dst[index + 1] = (src[index + 1] ?? 0) * alpha;
-          dst[index + 2] = (src[index + 2] ?? 0) * alpha;
-          dst[index + 3] = as;
-          continue;
-        }
-        const cs0 = (src[index] ?? 0) * alpha;
-        const cs1 = (src[index + 1] ?? 0) * alpha;
-        const cs2 = (src[index + 2] ?? 0) * alpha;
-        const cb0 = dst[index] ?? 0;
-        const cb1 = dst[index + 1] ?? 0;
-        const cb2 = dst[index + 2] ?? 0;
-        const invAb = 1 - ab;
-        dst[index] = cs0 * invAb + cb0 * invAs + cs0 * cb0;
-        dst[index + 1] = cs1 * invAb + cb1 * invAs + cs1 * cb1;
-        dst[index + 2] = cs2 * invAb + cb2 * invAs + cs2 * cb2;
-        dst[index + 3] = as + ab * invAs;
-      }
-    }
-    return;
-  }
-
-  if (operation === 'source-atop') {
-    for (let y = y0; y < y1; y++) {
-      let index = (y * width + x0) * 4;
-      const end = (y * width + x1) * 4;
-      for (; index < end; index += 4) {
-        const ab = dst[index + 3] ?? 0;
-        if (ab <= 0) {
-          continue;
-        }
-        const as = (src[index + 3] ?? 0) * alpha;
-        const invAs = 1 - as;
-        const factor = alpha * ab;
-        dst[index] = (src[index] ?? 0) * factor + (dst[index] ?? 0) * invAs;
-        dst[index + 1] = (src[index + 1] ?? 0) * factor + (dst[index + 1] ?? 0) * invAs;
-        dst[index + 2] = (src[index + 2] ?? 0) * factor + (dst[index + 2] ?? 0) * invAs;
-      }
-    }
-    return;
-  }
-
-  if (operation === 'destination-in') {
-    const start = fullSpan ? y0 * width * 4 : 0;
-    const limit = fullSpan ? y1 * width * 4 : dst.length;
-    if (fullSpan) {
-      for (let index = start; index < limit; index += 4) {
-        const as = (src[index + 3] ?? 0) * alpha;
-        dst[index] = (dst[index] ?? 0) * as;
-        dst[index + 1] = (dst[index + 1] ?? 0) * as;
-        dst[index + 2] = (dst[index + 2] ?? 0) * as;
-        dst[index + 3] = (dst[index + 3] ?? 0) * as;
-      }
-      return;
-    }
-    for (let y = 0; y < target.height; y++) {
-      for (let x = 0; x < width; x++) {
-        const index = (y * width + x) * 4;
-        const as = x >= x0 && x < x1 && y >= y0 && y < y1 ? (src[index + 3] ?? 0) * alpha : 0;
-        dst[index] = (dst[index] ?? 0) * as;
-        dst[index + 1] = (dst[index + 1] ?? 0) * as;
-        dst[index + 2] = (dst[index + 2] ?? 0) * as;
-        dst[index + 3] = (dst[index + 3] ?? 0) * as;
-      }
-    }
-    return;
-  }
-
-  if (operation === 'destination-out') {
-    for (let y = y0; y < y1; y++) {
-      let index = (y * width + x0) * 4;
-      const end = (y * width + x1) * 4;
-      for (; index < end; index += 4) {
-        const factor = 1 - (src[index + 3] ?? 0) * alpha;
-        dst[index] = (dst[index] ?? 0) * factor;
-        dst[index + 1] = (dst[index + 1] ?? 0) * factor;
-        dst[index + 2] = (dst[index + 2] ?? 0) * factor;
-        dst[index + 3] = (dst[index + 3] ?? 0) * factor;
-      }
-    }
-    return;
-  }
-
-  if (operation === 'copy') {
-    for (let index = 0; index < dst.length; index += 4) {
-      dst[index] = (src[index] ?? 0) * alpha;
-      dst[index + 1] = (src[index + 1] ?? 0) * alpha;
-      dst[index + 2] = (src[index + 2] ?? 0) * alpha;
-      dst[index + 3] = (src[index + 3] ?? 0) * alpha;
-    }
-    return;
-  }
-
-  if (operation === 'source-in') {
-    for (let index = 0; index < dst.length; index += 4) {
-      const factor = alpha * (dst[index + 3] ?? 0);
-      dst[index] = (src[index] ?? 0) * factor;
-      dst[index + 1] = (src[index + 1] ?? 0) * factor;
-      dst[index + 2] = (src[index + 2] ?? 0) * factor;
-      dst[index + 3] = (src[index + 3] ?? 0) * factor;
-    }
-    return;
-  }
-
-  if (operation === 'plus-lighter') {
-    for (let y = y0; y < y1; y++) {
-      let index = (y * width + x0) * 4;
-      const end = (y * width + x1) * 4;
-      for (; index < end; index += 4) {
-        const as = (src[index + 3] ?? 0) * alpha;
-        if (as <= 0) {
-          continue;
-        }
-        dst[index] = Math.min(1, (dst[index] ?? 0) + (src[index] ?? 0) * alpha);
-        dst[index + 1] = Math.min(1, (dst[index + 1] ?? 0) + (src[index + 1] ?? 0) * alpha);
-        dst[index + 2] = Math.min(1, (dst[index + 2] ?? 0) + (src[index + 2] ?? 0) * alpha);
-        dst[index + 3] = Math.min(1, (dst[index + 3] ?? 0) + as);
-      }
-    }
-    return;
-  }
-
-  const blend = isBlendMode(operation) ? SeparableBlends[operation] : undefined;
-  const nonSeparable = !blend && isNonSeparableMode(operation) ? operation : undefined;
-  const backdrop = new Float32Array(3);
-  const top = new Float32Array(3);
-  const mixed = new Float32Array(3);
-
-  for (let y = y0; y < y1; y++) {
-    let index = (y * width + x0) * 4;
-    const end = (y * width + x1) * 4;
-    for (; index < end; index += 4) {
-      const as = (src[index + 3] ?? 0) * alpha;
-      if (as <= 0) {
-        continue;
-      }
-      const ab = dst[index + 3] ?? 0;
-      if (ab <= 0) {
-        dst[index] = (src[index] ?? 0) * alpha;
-        dst[index + 1] = (src[index + 1] ?? 0) * alpha;
-        dst[index + 2] = (src[index + 2] ?? 0) * alpha;
-        dst[index + 3] = as;
-        continue;
-      }
-      const cs0 = (src[index] ?? 0) * alpha;
-      const cs1 = (src[index + 1] ?? 0) * alpha;
-      const cs2 = (src[index + 2] ?? 0) * alpha;
-      const cb0 = dst[index] ?? 0;
-      const cb1 = dst[index + 1] ?? 0;
-      const cb2 = dst[index + 2] ?? 0;
-      let m0 = 0;
-      let m1 = 0;
-      let m2 = 0;
-      if (blend) {
-        m0 = blend(cb0 / ab, cs0 / as);
-        m1 = blend(cb1 / ab, cs1 / as);
-        m2 = blend(cb2 / ab, cs2 / as);
-      } else if (nonSeparable) {
-        backdrop[0] = cb0 / ab;
-        backdrop[1] = cb1 / ab;
-        backdrop[2] = cb2 / ab;
-        top[0] = cs0 / as;
-        top[1] = cs1 / as;
-        top[2] = cs2 / as;
-        blendNonSeparable(nonSeparable, backdrop, top, mixed);
-        m0 = mixed[0] ?? 0;
-        m1 = mixed[1] ?? 0;
-        m2 = mixed[2] ?? 0;
-      }
-      const invAb = 1 - ab;
-      const invAs = 1 - as;
-      const asAb = as * ab;
-      dst[index] = cs0 * invAb + cb0 * invAs + asAb * m0;
-      dst[index + 1] = cs1 * invAb + cb1 * invAs + asAb * m1;
-      dst[index + 2] = cs2 * invAb + cb2 * invAs + asAb * m2;
-      dst[index + 3] = as + ab * invAs;
-    }
-  }
-}
-
-function isBlendMode(operation: CompositeOperation): operation is BlendMode {
-  return !['destination-in', 'destination-out', 'source-atop', 'source-in', 'copy'].includes(operation);
-}
-
-function blendNonSeparable(mode: NonSeparableMode, backdrop: Float32Array, source: Float32Array, out: Float32Array) {
-  switch (mode) {
-    case 'hue': {
-      setSaturation(source, getSaturation(backdrop), out);
-      setLuminosity(out, getLuma3(backdrop), out);
-      return;
-    }
-    case 'saturation': {
-      setSaturation(backdrop, getSaturation(source), out);
-      setLuminosity(out, getLuma3(backdrop), out);
-      return;
-    }
-    case 'color': {
-      setLuminosity(source, getLuma3(backdrop), out);
-      return;
-    }
-    case 'luminosity': {
-      setLuminosity(backdrop, getLuma3(source), out);
-      return;
-    }
-  }
-}
-
-// The W3C non-separable blend modes use the BT.601 luma weights.
-function getLuma3(color: Float32Array) {
-  return 0.3 * (color[0] ?? 0) + 0.59 * (color[1] ?? 0) + 0.11 * (color[2] ?? 0);
-}
-
-function getSaturation(color: Float32Array) {
-  return Math.max(color[0] ?? 0, color[1] ?? 0, color[2] ?? 0) - Math.min(color[0] ?? 0, color[1] ?? 0, color[2] ?? 0);
-}
-
-function setLuminosity(color: Float32Array, luma: number, out: Float32Array) {
-  const delta = luma - getLuma3(color);
-  for (let channel = 0; channel < 3; channel++) {
-    out[channel] = (color[channel] ?? 0) + delta;
-  }
-  const lum = getLuma3(out);
-  const low = Math.min(out[0] ?? 0, out[1] ?? 0, out[2] ?? 0);
-  const high = Math.max(out[0] ?? 0, out[1] ?? 0, out[2] ?? 0);
-  for (let channel = 0; channel < 3; channel++) {
-    const value = out[channel] ?? 0;
-    if (low < 0) {
-      out[channel] = lum + ((value - lum) * lum) / (lum - low);
-    } else if (high > 1) {
-      out[channel] = lum + ((value - lum) * (1 - lum)) / (high - lum);
-    }
-  }
-}
-
-function setSaturation(color: Float32Array, saturation: number, out: Float32Array) {
-  const values = [0, 1, 2].map((channel) => ({ channel, value: color[channel] ?? 0 }));
-  const [min, mid, max] = values.toSorted((a, b) => a.value - b.value);
-  if (!min || !mid || !max) {
-    return;
-  }
-  const range = max.value - min.value;
-  const midValue = range > 0 ? ((mid.value - min.value) * saturation) / range : 0;
-  out[max.channel] = range > 0 ? saturation : 0;
-  out[mid.channel] = midValue;
-  out[min.channel] = 0;
-}
-
-/**
- * Draws `source` into a new `width` × `height` surface at `placement`, scaled with bilinear filtering like
+ * Draws `source` into a zero-initialized `width` × `height` surface at `placement`, scaled with bilinear filtering like
  * Canvas 2D `drawImage`. Pixels outside the source are transparent.
  */
 export function placeSurface(
@@ -609,8 +250,8 @@ export function placeSurface(
   height: number,
   placement: Placement,
   ink?: PixelRect,
+  target: Surface = createSurface(width, height),
 ): Surface {
-  const target = createSurface(width, height);
   const srcWidth = source.width;
   const srcHeight = source.height;
   const srcData = source.data;
@@ -629,71 +270,154 @@ export function placeSurface(
   const y0 = Math.max(0, Math.floor(placement.y), Math.floor(topEdge));
   const x1 = Math.min(width, Math.ceil(placement.x + placement.width), Math.ceil(rightEdge));
   const y1 = Math.min(height, Math.ceil(placement.y + placement.height), Math.ceil(bottomEdge));
-  for (let y = y0; y < y1; y++) {
-    const sy = (y + 0.5 - placement.y) * scaleY - 0.5;
-    const top = Math.floor(sy);
-    const fy = sy - top;
-    const wy0 = 1 - fy;
-    const row0Valid = top >= 0 && top < srcHeight;
-    const row1Valid = top + 1 >= 0 && top + 1 < srcHeight;
-    if (!row0Valid && !row1Valid) {
+  if (x1 <= x0 || y1 <= y0 || srcWidth <= 0 || srcHeight <= 0) {
+    return target;
+  }
+
+  const alignedX = srcWidth === placement.width && Number.isInteger(placement.x);
+  const alignedY = srcHeight === placement.height && Number.isInteger(placement.y);
+  if (alignedX && alignedY) {
+    const cx0 = Math.max(x0, placement.x);
+    const cx1 = Math.min(x1, placement.x + srcWidth);
+    const cy0 = Math.max(y0, placement.y);
+    const cy1 = Math.min(y1, placement.y + srcHeight);
+    if (cx1 <= cx0 || cy1 <= cy0) {
+      return target;
+    }
+    const rowFloats = (cx1 - cx0) * 4;
+    const srcX = (cx0 - placement.x) * 4;
+    const dstX = cx0 * 4;
+    const srcStride = srcWidth * 4;
+    const dstStride = width * 4;
+    for (let y = cy0; y < cy1; y++) {
+      const srcOffset = (y - placement.y) * srcStride + srcX;
+      dstData.set(srcData.subarray(srcOffset, srcOffset + rowFloats), y * dstStride + dstX);
+    }
+    return target;
+  }
+
+  const vertical = computeTaps(y0, y1, placement.y, scaleY, srcHeight, srcWidth * 4, VerticalTapScratch);
+  const vFirst = vertical.first;
+  const vSecond = vertical.second;
+  const vLeft = vertical.left;
+  const vRight = vertical.right;
+  const spanY = y1 - y0;
+
+  if (alignedX) {
+    const cx0 = Math.max(x0, placement.x);
+    const cx1 = Math.min(x1, placement.x + srcWidth);
+    if (cx1 <= cx0) {
+      return target;
+    }
+    const rowFloats = (cx1 - cx0) * 4;
+    const srcX = (cx0 - placement.x) * 4;
+    const dstX = cx0 * 4;
+    const dstStride = width * 4;
+    for (let y = 0; y < spanY; y++) {
+      const wy0 = vLeft[y] ?? 0;
+      const wy1 = vRight[y] ?? 0;
+      if (wy0 === 0 && wy1 === 0) {
+        continue;
+      }
+      const dstStart = (y + y0) * dstStride + dstX;
+      const top = (vFirst[y] ?? 0) + srcX;
+      const bottom = (vSecond[y] ?? 0) + srcX;
+      if (wy1 === 0) {
+        if (wy0 === 1) {
+          dstData.set(srcData.subarray(top, top + rowFloats), dstStart);
+        } else {
+          for (let i = 0; i < rowFloats; i++) {
+            dstData[dstStart + i] = (srcData[top + i] ?? 0) * wy0;
+          }
+        }
+      } else if (wy0 === 0) {
+        if (wy1 === 1) {
+          dstData.set(srcData.subarray(bottom, bottom + rowFloats), dstStart);
+        } else {
+          for (let i = 0; i < rowFloats; i++) {
+            dstData[dstStart + i] = (srcData[bottom + i] ?? 0) * wy1;
+          }
+        }
+      } else {
+        for (let i = 0; i < rowFloats; i++) {
+          dstData[dstStart + i] = (srcData[top + i] ?? 0) * wy0 + (srcData[bottom + i] ?? 0) * wy1;
+        }
+      }
+    }
+    return target;
+  }
+
+  const horizontal = computeTaps(x0, x1, placement.x, scaleX, srcWidth, 4, HorizontalTapScratch);
+  const hFirst = horizontal.first;
+  const hSecond = horizontal.second;
+  const hLeft = horizontal.left;
+  const hRight = horizontal.right;
+  const spanX = x1 - x0;
+  const dstStride = width * 4;
+
+  for (let y = 0; y < spanY; y++) {
+    const wy0 = vLeft[y] ?? 0;
+    const wy1 = vRight[y] ?? 0;
+    if (wy0 === 0 && wy1 === 0) {
       continue;
     }
-    const row0Offset = top * srcWidth;
-    const row1Offset = (top + 1) * srcWidth;
-    const dstRow = y * width;
-    for (let x = x0; x < x1; x++) {
-      const sx = (x + 0.5 - placement.x) * scaleX - 0.5;
-      const left = Math.floor(sx);
-      const fx = sx - left;
-      const wx0 = 1 - fx;
-      const col0Valid = left >= 0 && left < srcWidth;
-      const col1Valid = left + 1 >= 0 && left + 1 < srcWidth;
-      let r = 0;
-      let g = 0;
-      let b = 0;
-      let a = 0;
-      if (row0Valid) {
-        if (col0Valid) {
-          const w = wx0 * wy0;
-          const idx = (row0Offset + left) * 4;
-          r += (srcData[idx] ?? 0) * w;
-          g += (srcData[idx + 1] ?? 0) * w;
-          b += (srcData[idx + 2] ?? 0) * w;
-          a += (srcData[idx + 3] ?? 0) * w;
-        }
-        if (col1Valid) {
-          const w = fx * wy0;
-          const idx = (row0Offset + left + 1) * 4;
-          r += (srcData[idx] ?? 0) * w;
-          g += (srcData[idx + 1] ?? 0) * w;
-          b += (srcData[idx + 2] ?? 0) * w;
-          a += (srcData[idx + 3] ?? 0) * w;
-        }
+    const top = vFirst[y] ?? 0;
+    const bottom = vSecond[y] ?? 0;
+    let dstIdx = (y + y0) * dstStride + x0 * 4;
+    if (wy1 === 0) {
+      for (let x = 0; x < spanX; x++, dstIdx += 4) {
+        const w0 = (hLeft[x] ?? 0) * wy0;
+        const w1 = (hRight[x] ?? 0) * wy0;
+        const i0 = top + (hFirst[x] ?? 0);
+        const i1 = top + (hSecond[x] ?? 0);
+        dstData[dstIdx] = (srcData[i0] ?? 0) * w0 + (srcData[i1] ?? 0) * w1;
+        dstData[dstIdx + 1] = (srcData[i0 + 1] ?? 0) * w0 + (srcData[i1 + 1] ?? 0) * w1;
+        dstData[dstIdx + 2] = (srcData[i0 + 2] ?? 0) * w0 + (srcData[i1 + 2] ?? 0) * w1;
+        dstData[dstIdx + 3] = (srcData[i0 + 3] ?? 0) * w0 + (srcData[i1 + 3] ?? 0) * w1;
       }
-      if (row1Valid) {
-        if (col0Valid) {
-          const w = wx0 * fy;
-          const idx = (row1Offset + left) * 4;
-          r += (srcData[idx] ?? 0) * w;
-          g += (srcData[idx + 1] ?? 0) * w;
-          b += (srcData[idx + 2] ?? 0) * w;
-          a += (srcData[idx + 3] ?? 0) * w;
-        }
-        if (col1Valid) {
-          const w = fx * fy;
-          const idx = (row1Offset + left + 1) * 4;
-          r += (srcData[idx] ?? 0) * w;
-          g += (srcData[idx + 1] ?? 0) * w;
-          b += (srcData[idx + 2] ?? 0) * w;
-          a += (srcData[idx + 3] ?? 0) * w;
-        }
+    } else if (wy0 === 0) {
+      for (let x = 0; x < spanX; x++, dstIdx += 4) {
+        const w0 = (hLeft[x] ?? 0) * wy1;
+        const w1 = (hRight[x] ?? 0) * wy1;
+        const i0 = bottom + (hFirst[x] ?? 0);
+        const i1 = bottom + (hSecond[x] ?? 0);
+        dstData[dstIdx] = (srcData[i0] ?? 0) * w0 + (srcData[i1] ?? 0) * w1;
+        dstData[dstIdx + 1] = (srcData[i0 + 1] ?? 0) * w0 + (srcData[i1 + 1] ?? 0) * w1;
+        dstData[dstIdx + 2] = (srcData[i0 + 2] ?? 0) * w0 + (srcData[i1 + 2] ?? 0) * w1;
+        dstData[dstIdx + 3] = (srcData[i0 + 3] ?? 0) * w0 + (srcData[i1 + 3] ?? 0) * w1;
       }
-      const dstIdx = (dstRow + x) * 4;
-      dstData[dstIdx] = r;
-      dstData[dstIdx + 1] = g;
-      dstData[dstIdx + 2] = b;
-      dstData[dstIdx + 3] = a;
+    } else {
+      for (let x = 0; x < spanX; x++, dstIdx += 4) {
+        const wx0 = hLeft[x] ?? 0;
+        const wx1 = hRight[x] ?? 0;
+        const w00 = wx0 * wy0;
+        const w01 = wx1 * wy0;
+        const w10 = wx0 * wy1;
+        const w11 = wx1 * wy1;
+        const left = hFirst[x] ?? 0;
+        const right = hSecond[x] ?? 0;
+        const i00 = top + left;
+        const i01 = top + right;
+        const i10 = bottom + left;
+        const i11 = bottom + right;
+        dstData[dstIdx] =
+          (srcData[i00] ?? 0) * w00 + (srcData[i01] ?? 0) * w01 + (srcData[i10] ?? 0) * w10 + (srcData[i11] ?? 0) * w11;
+        dstData[dstIdx + 1] =
+          (srcData[i00 + 1] ?? 0) * w00 +
+          (srcData[i01 + 1] ?? 0) * w01 +
+          (srcData[i10 + 1] ?? 0) * w10 +
+          (srcData[i11 + 1] ?? 0) * w11;
+        dstData[dstIdx + 2] =
+          (srcData[i00 + 2] ?? 0) * w00 +
+          (srcData[i01 + 2] ?? 0) * w01 +
+          (srcData[i10 + 2] ?? 0) * w10 +
+          (srcData[i11 + 2] ?? 0) * w11;
+        dstData[dstIdx + 3] =
+          (srcData[i00 + 3] ?? 0) * w00 +
+          (srcData[i01 + 3] ?? 0) * w01 +
+          (srcData[i10 + 3] ?? 0) * w10 +
+          (srcData[i11 + 3] ?? 0) * w11;
+      }
     }
   }
   return target;
@@ -705,57 +429,15 @@ export function placeAlphaFromSurface(
   width: number,
   height: number,
   placement: Placement,
+  target = new Float32Array(width * height),
 ): Float32Array {
-  const target = new Float32Array(width * height);
-  const srcWidth = source.width;
-  const srcHeight = source.height;
-  const srcData = source.data;
-  const scaleX = srcWidth / placement.width;
-  const scaleY = srcHeight / placement.height;
-  const x0 = Math.max(0, Math.floor(placement.x));
-  const y0 = Math.max(0, Math.floor(placement.y));
-  const x1 = Math.min(width, Math.ceil(placement.x + placement.width));
-  const y1 = Math.min(height, Math.ceil(placement.y + placement.height));
-  for (let y = y0; y < y1; y++) {
-    const sy = (y + 0.5 - placement.y) * scaleY - 0.5;
-    const top = Math.floor(sy);
-    const fy = sy - top;
-    const wy0 = 1 - fy;
-    const row0Valid = top >= 0 && top < srcHeight;
-    const row1Valid = top + 1 >= 0 && top + 1 < srcHeight;
-    if (!row0Valid && !row1Valid) {
-      continue;
-    }
-    const row0Offset = top * srcWidth;
-    const row1Offset = (top + 1) * srcWidth;
-    const dstRow = y * width;
-    for (let x = x0; x < x1; x++) {
-      const sx = (x + 0.5 - placement.x) * scaleX - 0.5;
-      const left = Math.floor(sx);
-      const fx = sx - left;
-      const wx0 = 1 - fx;
-      const col0Valid = left >= 0 && left < srcWidth;
-      const col1Valid = left + 1 >= 0 && left + 1 < srcWidth;
-      let a = 0;
-      if (row0Valid) {
-        if (col0Valid) {
-          a += (srcData[(row0Offset + left) * 4 + 3] ?? 0) * wx0 * wy0;
-        }
-        if (col1Valid) {
-          a += (srcData[(row0Offset + left + 1) * 4 + 3] ?? 0) * fx * wy0;
-        }
-      }
-      if (row1Valid) {
-        if (col0Valid) {
-          a += (srcData[(row1Offset + left) * 4 + 3] ?? 0) * wx0 * fy;
-        }
-        if (col1Valid) {
-          a += (srcData[(row1Offset + left + 1) * 4 + 3] ?? 0) * fx * fy;
-        }
-      }
-      target[dstRow + x] = a;
-    }
-  }
+  const rect = {
+    x0: Math.max(0, Math.floor(placement.x)),
+    y0: Math.max(0, Math.floor(placement.y)),
+    x1: Math.min(width, Math.ceil(placement.x + placement.width)),
+    y1: Math.min(height, Math.ceil(placement.y + placement.height)),
+  };
+  placeAlpha(source.data, source.width, source.height, 4, target, width, 1, placement, rect);
   return target;
 }
 
@@ -765,7 +447,7 @@ export interface PlacedAlphaSurface {
 }
 
 /**
- * Bilinearly places an alpha-only plane into a new black `width` × `height` surface, restricting work to
+ * Bilinearly places an alpha-only plane into a zero-initialized black `width` × `height` surface, restricting work to
  * `srcRect` (the non-zero bounds of `plane`) and returning the destination `rect`.
  */
 export function placeAlphaToSurface(
@@ -775,63 +457,415 @@ export function placeAlphaToSurface(
   height: number,
   placement: Placement,
   srcRect: PixelRect,
+  target: Surface = createSurface(width, height),
 ): PlacedAlphaSurface {
-  const target = createSurface(width, height);
   if (srcRect.x1 <= srcRect.x0 || srcRect.y1 <= srcRect.y0) {
     return { surface: target, rect: { x0: 0, y0: 0, x1: 0, y1: 0 } };
   }
-  const scaleX = srcSide / placement.width;
-  const scaleY = srcSide / placement.height;
   const invScaleX = placement.width / srcSide;
   const invScaleY = placement.height / srcSide;
   const x0 = Math.max(0, Math.floor(placement.x + (srcRect.x0 - 1) * invScaleX));
   const y0 = Math.max(0, Math.floor(placement.y + (srcRect.y0 - 1) * invScaleY));
   const x1 = Math.min(width, Math.ceil(placement.x + (srcRect.x1 + 1) * invScaleX));
   const y1 = Math.min(height, Math.ceil(placement.y + (srcRect.y1 + 1) * invScaleY));
-  const dstData = target.data;
-  for (let y = y0; y < y1; y++) {
-    const sy = (y + 0.5 - placement.y) * scaleY - 0.5;
-    const top = Math.floor(sy);
-    const fy = sy - top;
-    const wy0 = 1 - fy;
-    const row0Valid = top >= 0 && top < srcSide;
-    const row1Valid = top + 1 >= 0 && top + 1 < srcSide;
-    if (!row0Valid && !row1Valid) {
+  const rect = { x0, y0, x1, y1 };
+  placeAlpha(plane, srcSide, srcSide, 1, target.data, width, 4, placement, rect);
+  return { surface: target, rect };
+}
+
+interface TapScratch {
+  first: Int32Array;
+  second: Int32Array;
+  left: Float64Array;
+  right: Float64Array;
+}
+
+const MaxTapScratchLength = 4096;
+const HorizontalTapScratch: TapScratch = {
+  first: new Int32Array(0),
+  second: new Int32Array(0),
+  left: new Float64Array(0),
+  right: new Float64Array(0),
+};
+const VerticalTapScratch: TapScratch = {
+  first: new Int32Array(0),
+  second: new Int32Array(0),
+  left: new Float64Array(0),
+  right: new Float64Array(0),
+};
+
+// Precompute the two taps per axis. Out-of-bounds taps have zero weight
+// and point to a valid texel so the inner loop needs no edge checks.
+function computeTaps(
+  start: number,
+  end: number,
+  origin: number,
+  scale: number,
+  size: number,
+  stride: number,
+  scratch: TapScratch,
+): TapScratch {
+  const count = end - start;
+  let first: Int32Array;
+  let second: Int32Array;
+  let left: Float64Array;
+  let right: Float64Array;
+  if (count <= MaxTapScratchLength) {
+    if (scratch.first.length < count) {
+      scratch.first = new Int32Array(count);
+      scratch.second = new Int32Array(count);
+      scratch.left = new Float64Array(count);
+      scratch.right = new Float64Array(count);
+    }
+    first = scratch.first;
+    second = scratch.second;
+    left = scratch.left;
+    right = scratch.right;
+  } else {
+    first = new Int32Array(count);
+    second = new Int32Array(count);
+    left = new Float64Array(count);
+    right = new Float64Array(count);
+  }
+  for (let i = 0; i < count; i++) {
+    const pos = (start + i + 0.5 - origin) * scale - 0.5;
+    const base = Math.floor(pos);
+    const fraction = pos - base;
+    if (base >= 0 && base < size) {
+      first[i] = base * stride;
+      left[i] = 1 - fraction;
+    } else {
+      first[i] = 0;
+      left[i] = 0;
+    }
+    if (base + 1 >= 0 && base + 1 < size) {
+      second[i] = (base + 1) * stride;
+      right[i] = fraction;
+    } else {
+      second[i] = 0;
+      right[i] = 0;
+    }
+  }
+  return { first, second, left, right };
+}
+
+function sampleAlpha2xBorder(
+  source: Float32Array,
+  srcWidth: number,
+  srcHeight: number,
+  srcRowStride: number,
+  ox: number,
+  oy: number,
+  bx: number,
+  by: number,
+): number {
+  const sx = bx * 2 - ox;
+  const sy = by * 2 - oy;
+  let sum = 0;
+  if (sy >= 0 && sy < srcHeight) {
+    const row = sy * srcRowStride + 3;
+    if (sx >= 0 && sx < srcWidth) {
+      sum += source[row + sx * 4] ?? 0;
+    }
+    if (sx + 1 >= 0 && sx + 1 < srcWidth) {
+      sum += source[row + (sx + 1) * 4] ?? 0;
+    }
+  }
+  if (sy + 1 >= 0 && sy + 1 < srcHeight) {
+    const row = (sy + 1) * srcRowStride + 3;
+    if (sx >= 0 && sx < srcWidth) {
+      sum += source[row + sx * 4] ?? 0;
+    }
+    if (sx + 1 >= 0 && sx + 1 < srcWidth) {
+      sum += source[row + (sx + 1) * 4] ?? 0;
+    }
+  }
+  return sum * 0.25;
+}
+
+function placeAlphaDownsample2x(
+  source: Float32Array,
+  srcWidth: number,
+  srcHeight: number,
+  target: Float32Array,
+  width: number,
+  placement: Placement,
+  rect: PixelRect,
+) {
+  const { x0, y0, x1, y1 } = rect;
+  const ox = placement.x * 2;
+  const oy = placement.y * 2;
+  const ix0 = Math.max(x0, Math.ceil(ox / 2));
+  const ix1 = Math.min(x1, Math.floor((ox + srcWidth - 2) / 2) + 1);
+  const iy0 = Math.max(y0, Math.ceil(oy / 2));
+  const iy1 = Math.min(y1, Math.floor((oy + srcHeight - 2) / 2) + 1);
+  const srcRowStride = srcWidth * 4;
+  const topEnd = Math.min(iy0, y1);
+  for (let y = y0; y < topEnd; y++) {
+    const rowDst = y * width;
+    for (let x = x0; x < x1; x++) {
+      target[rowDst + x] = sampleAlpha2xBorder(source, srcWidth, srcHeight, srcRowStride, ox, oy, x, y);
+    }
+  }
+  const leftEnd = Math.min(ix0, x1);
+  const rightStart = Math.max(ix1, x0);
+  for (let y = iy0; y < iy1; y++) {
+    const rowDst = y * width;
+    for (let x = x0; x < leftEnd; x++) {
+      target[rowDst + x] = sampleAlpha2xBorder(source, srcWidth, srcHeight, srcRowStride, ox, oy, x, y);
+    }
+    if (ix1 > ix0) {
+      const sy = y * 2 - oy;
+      let top = (sy * srcWidth + (ix0 * 2 - ox)) * 4 + 3;
+      let bottom = top + srcRowStride;
+      let dst = rowDst + ix0;
+      for (let x = ix0; x < ix1; x++, top += 8, bottom += 8) {
+        target[dst++] =
+          ((source[top] ?? 0) + (source[top + 4] ?? 0) + (source[bottom] ?? 0) + (source[bottom + 4] ?? 0)) * 0.25;
+      }
+    }
+    for (let x = rightStart; x < x1; x++) {
+      target[rowDst + x] = sampleAlpha2xBorder(source, srcWidth, srcHeight, srcRowStride, ox, oy, x, y);
+    }
+  }
+  const bottomStart = Math.max(iy1, y0);
+  for (let y = bottomStart; y < y1; y++) {
+    const rowDst = y * width;
+    for (let x = x0; x < x1; x++) {
+      target[rowDst + x] = sampleAlpha2xBorder(source, srcWidth, srcHeight, srcRowStride, ox, oy, x, y);
+    }
+  }
+}
+
+function placeAlphaAligned(
+  source: Float32Array,
+  srcWidth: number,
+  srcChannels: 1 | 4,
+  target: Float32Array,
+  width: number,
+  channels: 1 | 4,
+  placement: Placement,
+  rect: PixelRect,
+  vertical: TapScratch,
+) {
+  const { x0, y0, x1, y1 } = rect;
+  const start = Math.max(x0, placement.x);
+  const end = Math.min(x1, placement.x + srcWidth);
+  if (end <= start) {
+    return;
+  }
+  const spanY = y1 - y0;
+  const vFirst = vertical.first;
+  const vSecond = vertical.second;
+  const vLeft = vertical.left;
+  const vRight = vertical.right;
+  const alphaOffset = srcChannels - 1;
+  const srcStart = (start - placement.x) * srcChannels;
+  if (channels === 1) {
+    for (let y = 0; y < spanY; y++) {
+      const wy0 = vLeft[y] ?? 0;
+      const wy1 = vRight[y] ?? 0;
+      if (wy0 === 0 && wy1 === 0) {
+        continue;
+      }
+      const top = (vFirst[y] ?? 0) + alphaOffset;
+      const bottom = (vSecond[y] ?? 0) + alphaOffset;
+      let dst = (y + y0) * width + start;
+      if (wy1 === 0 && wy0 === 1) {
+        if (srcChannels === 4) {
+          const sEnd = top + srcStart + (end - start) * 4;
+          for (let s = top + srcStart; s < sEnd; s += 4) {
+            target[dst++] = source[s] ?? 0;
+          }
+        } else {
+          target.set(source.subarray(top + srcStart, top + srcStart + (end - start)), dst);
+        }
+      } else if (wy1 === 0) {
+        let src = srcStart;
+        for (let x = start; x < end; x++, src += srcChannels) {
+          target[dst++] = (source[top + src] ?? 0) * wy0;
+        }
+      } else if (wy0 === 0) {
+        let src = srcStart;
+        for (let x = start; x < end; x++, src += srcChannels) {
+          target[dst++] = (source[bottom + src] ?? 0) * wy1;
+        }
+      } else {
+        let src = srcStart;
+        for (let x = start; x < end; x++, src += srcChannels) {
+          target[dst++] = (source[top + src] ?? 0) * wy0 + (source[bottom + src] ?? 0) * wy1;
+        }
+      }
+    }
+    return;
+  }
+  for (let y = 0; y < spanY; y++) {
+    const wy0 = vLeft[y] ?? 0;
+    const wy1 = vRight[y] ?? 0;
+    if (wy0 === 0 && wy1 === 0) {
       continue;
     }
-    const row0Offset = top * srcSide;
-    const row1Offset = (top + 1) * srcSide;
-    const dstRow = y * width;
-    for (let x = x0; x < x1; x++) {
-      const sx = (x + 0.5 - placement.x) * scaleX - 0.5;
-      const left = Math.floor(sx);
-      const fx = sx - left;
-      const wx0 = 1 - fx;
-      const col0Valid = left >= 0 && left < srcSide;
-      const col1Valid = left + 1 >= 0 && left + 1 < srcSide;
-      let a = 0;
-      if (row0Valid) {
-        if (col0Valid) {
-          a += (plane[row0Offset + left] ?? 0) * wx0 * wy0;
-        }
-        if (col1Valid) {
-          a += (plane[row0Offset + left + 1] ?? 0) * fx * wy0;
+    const top = (vFirst[y] ?? 0) + alphaOffset;
+    const bottom = (vSecond[y] ?? 0) + alphaOffset;
+    let dst = ((y + y0) * width + start) * 4 + 3;
+    let src = srcStart;
+    if (wy1 === 0) {
+      for (let x = start; x < end; x++, src += srcChannels, dst += 4) {
+        const alpha = (source[top + src] ?? 0) * wy0;
+        if (alpha > 0) {
+          target[dst] = alpha;
         }
       }
-      if (row1Valid) {
-        if (col0Valid) {
-          a += (plane[row1Offset + left] ?? 0) * wx0 * fy;
-        }
-        if (col1Valid) {
-          a += (plane[row1Offset + left + 1] ?? 0) * fx * fy;
+    } else if (wy0 === 0) {
+      for (let x = start; x < end; x++, src += srcChannels, dst += 4) {
+        const alpha = (source[bottom + src] ?? 0) * wy1;
+        if (alpha > 0) {
+          target[dst] = alpha;
         }
       }
-      if (a > 0) {
-        dstData[(dstRow + x) * 4 + 3] = a;
+    } else {
+      for (let x = start; x < end; x++, src += srcChannels, dst += 4) {
+        const alpha = (source[top + src] ?? 0) * wy0 + (source[bottom + src] ?? 0) * wy1;
+        if (alpha > 0) {
+          target[dst] = alpha;
+        }
       }
     }
   }
-  return { surface: target, rect: { x0, y0, x1, y1 } };
+}
+
+function placeAlpha(
+  source: Float32Array,
+  srcWidth: number,
+  srcHeight: number,
+  srcChannels: 1 | 4,
+  target: Float32Array,
+  width: number,
+  channels: 1 | 4,
+  placement: Placement,
+  rect: PixelRect,
+) {
+  const { x0, y0, x1, y1 } = rect;
+  if (x1 <= x0 || y1 <= y0 || srcWidth <= 0 || srcHeight <= 0) {
+    return;
+  }
+  const scaleX = srcWidth / placement.width;
+  const scaleY = srcHeight / placement.height;
+
+  // Exact 2x box-center downsample (1024 -> 512 shadow work plane).
+  if (
+    srcChannels === 4 &&
+    channels === 1 &&
+    scaleX === 2 &&
+    scaleY === 2 &&
+    Number.isInteger(placement.x * 2) &&
+    Number.isInteger(placement.y * 2)
+  ) {
+    placeAlphaDownsample2x(source, srcWidth, srcHeight, target, width, placement, rect);
+    return;
+  }
+
+  const vertical = computeTaps(y0, y1, placement.y, scaleY, srcHeight, srcWidth * srcChannels, VerticalTapScratch);
+  if (srcWidth === placement.width && Number.isInteger(placement.x)) {
+    placeAlphaAligned(source, srcWidth, srcChannels, target, width, channels, placement, rect, vertical);
+    return;
+  }
+
+  const horizontal = computeTaps(x0, x1, placement.x, scaleX, srcWidth, srcChannels, HorizontalTapScratch);
+  const hFirst = horizontal.first;
+  const hSecond = horizontal.second;
+  const hLeft = horizontal.left;
+  const hRight = horizontal.right;
+  const vFirst = vertical.first;
+  const vSecond = vertical.second;
+  const vLeft = vertical.left;
+  const vRight = vertical.right;
+  const spanX = x1 - x0;
+  const spanY = y1 - y0;
+  const alphaOffset = srcChannels - 1;
+
+  if (channels === 1) {
+    for (let y = 0; y < spanY; y++) {
+      const wy0 = vLeft[y] ?? 0;
+      const wy1 = vRight[y] ?? 0;
+      if (wy0 === 0 && wy1 === 0) {
+        continue;
+      }
+      const top = (vFirst[y] ?? 0) + alphaOffset;
+      const bottom = (vSecond[y] ?? 0) + alphaOffset;
+      let dst = (y + y0) * width + x0;
+      if (wy1 === 0) {
+        for (let x = 0; x < spanX; x++) {
+          target[dst++] =
+            ((source[top + (hFirst[x] ?? 0)] ?? 0) * (hLeft[x] ?? 0) +
+              (source[top + (hSecond[x] ?? 0)] ?? 0) * (hRight[x] ?? 0)) *
+            wy0;
+        }
+      } else if (wy0 === 0) {
+        for (let x = 0; x < spanX; x++) {
+          target[dst++] =
+            ((source[bottom + (hFirst[x] ?? 0)] ?? 0) * (hLeft[x] ?? 0) +
+              (source[bottom + (hSecond[x] ?? 0)] ?? 0) * (hRight[x] ?? 0)) *
+            wy1;
+        }
+      } else {
+        for (let x = 0; x < spanX; x++) {
+          const left = hFirst[x] ?? 0;
+          const right = hSecond[x] ?? 0;
+          const wx0 = hLeft[x] ?? 0;
+          const wx1 = hRight[x] ?? 0;
+          target[dst++] =
+            ((source[top + left] ?? 0) * wx0 + (source[top + right] ?? 0) * wx1) * wy0 +
+            ((source[bottom + left] ?? 0) * wx0 + (source[bottom + right] ?? 0) * wx1) * wy1;
+        }
+      }
+    }
+  } else {
+    for (let y = 0; y < spanY; y++) {
+      const wy0 = vLeft[y] ?? 0;
+      const wy1 = vRight[y] ?? 0;
+      if (wy0 === 0 && wy1 === 0) {
+        continue;
+      }
+      const top = (vFirst[y] ?? 0) + alphaOffset;
+      const bottom = (vSecond[y] ?? 0) + alphaOffset;
+      let dst = ((y + y0) * width + x0) * 4 + 3;
+      if (wy1 === 0) {
+        for (let x = 0; x < spanX; x++, dst += 4) {
+          const alpha =
+            ((source[top + (hFirst[x] ?? 0)] ?? 0) * (hLeft[x] ?? 0) +
+              (source[top + (hSecond[x] ?? 0)] ?? 0) * (hRight[x] ?? 0)) *
+            wy0;
+          if (alpha > 0) {
+            target[dst] = alpha;
+          }
+        }
+      } else if (wy0 === 0) {
+        for (let x = 0; x < spanX; x++, dst += 4) {
+          const alpha =
+            ((source[bottom + (hFirst[x] ?? 0)] ?? 0) * (hLeft[x] ?? 0) +
+              (source[bottom + (hSecond[x] ?? 0)] ?? 0) * (hRight[x] ?? 0)) *
+            wy1;
+          if (alpha > 0) {
+            target[dst] = alpha;
+          }
+        }
+      } else {
+        for (let x = 0; x < spanX; x++, dst += 4) {
+          const left = hFirst[x] ?? 0;
+          const right = hSecond[x] ?? 0;
+          const wx0 = hLeft[x] ?? 0;
+          const wx1 = hRight[x] ?? 0;
+          const alpha =
+            ((source[top + left] ?? 0) * wx0 + (source[top + right] ?? 0) * wx1) * wy0 +
+            ((source[bottom + left] ?? 0) * wx0 + (source[bottom + right] ?? 0) * wx1) * wy1;
+          if (alpha > 0) {
+            target[dst] = alpha;
+          }
+        }
+      }
+    }
+  }
 }
 
 /** Bilinear sample at texel coordinates with WebGL `CLAMP_TO_EDGE` addressing. */
@@ -880,12 +914,9 @@ export function blurPlanes(data: Float32Array, width: number, channels: number, 
   if (sigma < 0.5 || columns <= 0 || rows <= 0) {
     return;
   }
-  if (channels === 1) {
-    blurSinglePlane(data, width, sigma, rect, columns, rows);
-    return;
-  }
-  if (channels === 4) {
-    blurFourPlanes(data, width, sigma, rect, columns, rows);
+  if (channels === 1 || channels === 4) {
+    const weights = sigma <= ExactBlurMaxSigma ? buildGaussianWeights(sigma).weights : undefined;
+    blurChannels(data, width, channels, rect, weights, weights ? [] : getBoxWidths(sigma));
     return;
   }
   const blurLine = createLineBlur(sigma, Math.max(columns, rows));
@@ -928,262 +959,6 @@ function buildGaussianWeights(sigma: number) {
     weights[i] = (weights[i] ?? 0) / total;
   }
   return { radius, weights };
-}
-
-function boxPassSingle(source: Float32Array, target: Float32Array, length: number, boxWidth: number) {
-  const radius = (boxWidth - 1) >> 1;
-  const inv = 1 / boxWidth;
-  let sum = 0;
-  const initEnd = radius < length ? radius : length - 1;
-  for (let tap = 0; tap <= initEnd; tap++) {
-    sum += source[tap] ?? 0;
-  }
-  for (let i = 0; i < length; i++) {
-    target[i] = sum * inv;
-    const entering = i + radius + 1;
-    const leaving = i - radius;
-    if (entering < length) {
-      sum += source[entering] ?? 0;
-    }
-    if (leaving >= 0) {
-      sum -= source[leaving] ?? 0;
-    }
-  }
-}
-
-function boxPassFour(source: Float32Array, target: Float32Array, length: number, boxWidth: number) {
-  const radius = (boxWidth - 1) >> 1;
-  const inv = 1 / boxWidth;
-  let s0 = 0;
-  let s1 = 0;
-  let s2 = 0;
-  let s3 = 0;
-  const initEnd = radius < length ? radius : length - 1;
-  for (let tap = 0; tap <= initEnd; tap++) {
-    const base = tap * 4;
-    s0 += source[base] ?? 0;
-    s1 += source[base + 1] ?? 0;
-    s2 += source[base + 2] ?? 0;
-    s3 += source[base + 3] ?? 0;
-  }
-  for (let i = 0; i < length; i++) {
-    const out = i * 4;
-    target[out] = s0 * inv;
-    target[out + 1] = s1 * inv;
-    target[out + 2] = s2 * inv;
-    target[out + 3] = s3 * inv;
-    const entering = i + radius + 1;
-    const leaving = i - radius;
-    if (entering < length) {
-      const e = entering * 4;
-      s0 += source[e] ?? 0;
-      s1 += source[e + 1] ?? 0;
-      s2 += source[e + 2] ?? 0;
-      s3 += source[e + 3] ?? 0;
-    }
-    if (leaving >= 0) {
-      const l = leaving * 4;
-      s0 -= source[l] ?? 0;
-      s1 -= source[l + 1] ?? 0;
-      s2 -= source[l + 2] ?? 0;
-      s3 -= source[l + 3] ?? 0;
-    }
-  }
-}
-
-function blurSinglePlane(
-  data: Float32Array,
-  width: number,
-  sigma: number,
-  rect: PixelRect,
-  columns: number,
-  rows: number,
-) {
-  const maxLen = Math.max(columns, rows);
-  const srcBuf = new Float32Array(maxLen);
-  const dstBuf = new Float32Array(maxLen);
-
-  if (sigma <= ExactBlurMaxSigma) {
-    const { radius, weights } = buildGaussianWeights(sigma);
-    const convolve = (length: number) => {
-      for (let i = 0; i < length; i++) {
-        let sum = 0;
-        const from = i > radius ? i - radius : 0;
-        const to = i + radius < length ? i + radius : length - 1;
-        const wOffset = radius - i;
-        for (let tap = from; tap <= to; tap++) {
-          sum += (srcBuf[tap] ?? 0) * (weights[tap + wOffset] ?? 0);
-        }
-        dstBuf[i] = sum;
-      }
-    };
-    for (let y = rect.y0; y < rect.y1; y++) {
-      const start = y * width + rect.x0;
-      for (let x = 0; x < columns; x++) {
-        srcBuf[x] = data[start + x] ?? 0;
-      }
-      convolve(columns);
-      for (let x = 0; x < columns; x++) {
-        data[start + x] = dstBuf[x] ?? 0;
-      }
-    }
-    for (let x = rect.x0; x < rect.x1; x++) {
-      let at = rect.y0 * width + x;
-      for (let y = 0; y < rows; y++, at += width) {
-        srcBuf[y] = data[at] ?? 0;
-      }
-      convolve(rows);
-      at = rect.y0 * width + x;
-      for (let y = 0; y < rows; y++, at += width) {
-        data[at] = dstBuf[y] ?? 0;
-      }
-    }
-    return;
-  }
-
-  const widths = getBoxWidths(sigma);
-  const w0 = widths[0] ?? 1;
-  const w1 = widths[1] ?? 1;
-  const w2 = widths[2] ?? 1;
-
-  for (let y = rect.y0; y < rect.y1; y++) {
-    const start = y * width + rect.x0;
-    for (let x = 0; x < columns; x++) {
-      srcBuf[x] = data[start + x] ?? 0;
-    }
-    boxPassSingle(srcBuf, dstBuf, columns, w0);
-    boxPassSingle(dstBuf, srcBuf, columns, w1);
-    boxPassSingle(srcBuf, dstBuf, columns, w2);
-    for (let x = 0; x < columns; x++) {
-      data[start + x] = dstBuf[x] ?? 0;
-    }
-  }
-  for (let x = rect.x0; x < rect.x1; x++) {
-    let at = rect.y0 * width + x;
-    for (let y = 0; y < rows; y++, at += width) {
-      srcBuf[y] = data[at] ?? 0;
-    }
-    boxPassSingle(srcBuf, dstBuf, rows, w0);
-    boxPassSingle(dstBuf, srcBuf, rows, w1);
-    boxPassSingle(srcBuf, dstBuf, rows, w2);
-    at = rect.y0 * width + x;
-    for (let y = 0; y < rows; y++, at += width) {
-      data[at] = dstBuf[y] ?? 0;
-    }
-  }
-}
-
-function blurFourPlanes(
-  data: Float32Array,
-  width: number,
-  sigma: number,
-  rect: PixelRect,
-  columns: number,
-  rows: number,
-) {
-  const maxLen = Math.max(columns, rows);
-  const srcBuf = new Float32Array(maxLen * 4);
-  const dstBuf = new Float32Array(maxLen * 4);
-  const rowStride = width * 4;
-
-  if (sigma <= ExactBlurMaxSigma) {
-    const { radius, weights } = buildGaussianWeights(sigma);
-    const convolve = (length: number) => {
-      for (let i = 0; i < length; i++) {
-        let s0 = 0;
-        let s1 = 0;
-        let s2 = 0;
-        let s3 = 0;
-        const from = i > radius ? i - radius : 0;
-        const to = i + radius < length ? i + radius : length - 1;
-        const wOffset = radius - i;
-        for (let tap = from; tap <= to; tap++) {
-          const w = weights[tap + wOffset] ?? 0;
-          const base = tap * 4;
-          s0 += (srcBuf[base] ?? 0) * w;
-          s1 += (srcBuf[base + 1] ?? 0) * w;
-          s2 += (srcBuf[base + 2] ?? 0) * w;
-          s3 += (srcBuf[base + 3] ?? 0) * w;
-        }
-        const out = i * 4;
-        dstBuf[out] = s0;
-        dstBuf[out + 1] = s1;
-        dstBuf[out + 2] = s2;
-        dstBuf[out + 3] = s3;
-      }
-    };
-    for (let y = rect.y0; y < rect.y1; y++) {
-      const start = (y * width + rect.x0) * 4;
-      const len4 = columns * 4;
-      for (let i = 0; i < len4; i++) {
-        srcBuf[i] = data[start + i] ?? 0;
-      }
-      convolve(columns);
-      for (let i = 0; i < len4; i++) {
-        data[start + i] = dstBuf[i] ?? 0;
-      }
-    }
-    for (let x = rect.x0; x < rect.x1; x++) {
-      let at = (rect.y0 * width + x) * 4;
-      for (let y = 0; y < rows; y++, at += rowStride) {
-        const dst = y * 4;
-        srcBuf[dst] = data[at] ?? 0;
-        srcBuf[dst + 1] = data[at + 1] ?? 0;
-        srcBuf[dst + 2] = data[at + 2] ?? 0;
-        srcBuf[dst + 3] = data[at + 3] ?? 0;
-      }
-      convolve(rows);
-      at = (rect.y0 * width + x) * 4;
-      for (let y = 0; y < rows; y++, at += rowStride) {
-        const src = y * 4;
-        data[at] = dstBuf[src] ?? 0;
-        data[at + 1] = dstBuf[src + 1] ?? 0;
-        data[at + 2] = dstBuf[src + 2] ?? 0;
-        data[at + 3] = dstBuf[src + 3] ?? 0;
-      }
-    }
-    return;
-  }
-
-  const widths = getBoxWidths(sigma);
-  const w0 = widths[0] ?? 1;
-  const w1 = widths[1] ?? 1;
-  const w2 = widths[2] ?? 1;
-
-  for (let y = rect.y0; y < rect.y1; y++) {
-    const start = (y * width + rect.x0) * 4;
-    const len4 = columns * 4;
-    for (let i = 0; i < len4; i++) {
-      srcBuf[i] = data[start + i] ?? 0;
-    }
-    boxPassFour(srcBuf, dstBuf, columns, w0);
-    boxPassFour(dstBuf, srcBuf, columns, w1);
-    boxPassFour(srcBuf, dstBuf, columns, w2);
-    for (let i = 0; i < len4; i++) {
-      data[start + i] = dstBuf[i] ?? 0;
-    }
-  }
-  for (let x = rect.x0; x < rect.x1; x++) {
-    let at = (rect.y0 * width + x) * 4;
-    for (let y = 0; y < rows; y++, at += rowStride) {
-      const dst = y * 4;
-      srcBuf[dst] = data[at] ?? 0;
-      srcBuf[dst + 1] = data[at + 1] ?? 0;
-      srcBuf[dst + 2] = data[at + 2] ?? 0;
-      srcBuf[dst + 3] = data[at + 3] ?? 0;
-    }
-    boxPassFour(srcBuf, dstBuf, rows, w0);
-    boxPassFour(dstBuf, srcBuf, rows, w1);
-    boxPassFour(srcBuf, dstBuf, rows, w2);
-    at = (rect.y0 * width + x) * 4;
-    for (let y = 0; y < rows; y++, at += rowStride) {
-      const src = y * 4;
-      data[at] = dstBuf[src] ?? 0;
-      data[at + 1] = dstBuf[src + 1] ?? 0;
-      data[at + 2] = dstBuf[src + 2] ?? 0;
-      data[at + 3] = dstBuf[src + 3] ?? 0;
-    }
-  }
 }
 
 /** Returns a function that blurs the first `length` values of a line in place, with zeros past both ends. */
@@ -1253,6 +1028,31 @@ export interface SdfField {
 const Inside = 0.5;
 const NormalStep = 2;
 
+const NeighborXScratch = new Float64Array(9);
+const NeighborDySqScratch = new Float64Array(9);
+const NeighborDx = new Int8Array([-1, 0, 1, -1, 0, 1, -1, 0, 1]);
+const NeighborDy = new Int8Array([-1, -1, -1, 0, 0, 0, 1, 1, 1]);
+
+function getSdfBuffers(area: number, columns: number, rows: number) {
+  // A contour seed is at most one texel from the center of its pixel.
+  // Signed sixteenths therefore fit in a byte at any canvas resolution.
+  const Row = rows <= 65_535 ? Uint16Array : Uint32Array;
+  const { buffer, start } = filterWorkspace(columns * 24 + 8 + area * (4 + Row.BYTES_PER_ELEMENT));
+  const vertexVal = new Float64Array(buffer, start, columns);
+  const bounds = new Float64Array(buffer, start + columns * 8, columns + 1);
+  const last = new Int32Array(buffer, start + columns * 16 + 8, columns);
+  const vertices = new Int32Array(buffer, start + columns * 20 + 8, columns);
+  const base = start + columns * 24 + 8;
+  const seedRow = new Row(buffer, base, area);
+  const bitsStart = base + seedRow.byteLength;
+  const seedBits = new Uint16Array(buffer, bitsStart, area);
+  const seedX = new Int8Array(buffer, bitsStart + 2 * area, area);
+  const seedY = new Int8Array(buffer, bitsStart + 3 * area, area);
+  seedRow.fill(0);
+  seedBits.fill(0);
+  return { seedBits, seedX, seedY, seedRow, last, vertices, vertexVal, bounds };
+}
+
 /**
  * Builds Liquid Composer's SDF field on a rectangular `width` × `height` coverage `mask`: subpixel seeds on the
  * 0.5 isoline, exact nearest seed (Felzenszwalb–Huttenlocher), signed distances clamped to `reach` texels, and
@@ -1265,24 +1065,44 @@ export function buildSdfFieldRect(
   rect: PixelRect,
   reach: number,
   pixelsPerTexel = 1,
+  reusable?: SdfField,
 ): SdfField {
   const total = width * height;
-  const signed = buildSignedDistances(mask, width, height, rect, reach);
-  const distance = new Float32Array(total).fill(-reach * pixelsPerTexel);
-  const normalX = new Float32Array(total);
-  const normalY = new Float32Array(total);
+  const storage = reusable?.width === width && reusable.height === height ? reusable : undefined;
+  const signed = buildSignedDistances(mask, width, height, rect, reach, storage?.distance);
+  const distance = pixelsPerTexel === 1 ? signed : new Float32Array(total).fill(-reach * pixelsPerTexel);
+  const normalX = storage?.normalX.fill(0) ?? new Float32Array(total);
+  const normalY = storage?.normalY.fill(0) ?? new Float32Array(total);
   const maxX = width - 1;
   const maxY = height - 1;
+  const rx0 = rect.x0;
+  const rx1 = rect.x1;
+  const ix0 = Math.max(rx0, NormalStep);
+  const ix1 = Math.min(rx1, width - NormalStep);
+
   for (let y = rect.y0; y < rect.y1; y++) {
     const rowOffset = y * width;
     const yUp = (y >= NormalStep ? y - NormalStep : 0) * width;
     const yDown = (y + NormalStep <= maxY ? y + NormalStep : maxY) * width;
-    for (let x = rect.x0; x < rect.x1; x++) {
+
+    const leftEnd = Math.min(ix0, rx1);
+    for (let x = rx0; x < leftEnd; x++) {
       const index = rowOffset + x;
-      distance[index] = (signed[index] ?? 0) * pixelsPerTexel;
       const xLeft = x >= NormalStep ? x - NormalStep : 0;
       const xRight = x + NormalStep <= maxX ? x + NormalStep : maxX;
       const gx = (signed[rowOffset + xRight] ?? -reach) - (signed[rowOffset + xLeft] ?? -reach);
+      const gy = (signed[yDown + x] ?? -reach) - (signed[yUp + x] ?? -reach);
+      if (gx !== 0 || gy !== 0) {
+        const lenSq = gx * gx + gy * gy;
+        const invLen = lenSq > 1e-8 ? -1 / Math.sqrt(lenSq) : -1e4;
+        normalX[index] = gx * invLen;
+        normalY[index] = gy * invLen;
+      }
+    }
+
+    for (let x = ix0; x < ix1; x++) {
+      const index = rowOffset + x;
+      const gx = (signed[index + NormalStep] ?? -reach) - (signed[index - NormalStep] ?? -reach);
       const gy = (signed[yDown + x] ?? -reach) - (signed[yUp + x] ?? -reach);
       if (gx === 0 && gy === 0) {
         continue;
@@ -1291,6 +1111,27 @@ export function buildSdfFieldRect(
       const invLen = lenSq > 1e-8 ? -1 / Math.sqrt(lenSq) : -1e4;
       normalX[index] = gx * invLen;
       normalY[index] = gy * invLen;
+    }
+
+    const rightStart = Math.max(ix1, rx0);
+    for (let x = rightStart; x < rx1; x++) {
+      const index = rowOffset + x;
+      const xLeft = x >= NormalStep ? x - NormalStep : 0;
+      const xRight = x + NormalStep <= maxX ? x + NormalStep : maxX;
+      const gx = (signed[rowOffset + xRight] ?? -reach) - (signed[rowOffset + xLeft] ?? -reach);
+      const gy = (signed[yDown + x] ?? -reach) - (signed[yUp + x] ?? -reach);
+      if (gx !== 0 || gy !== 0) {
+        const lenSq = gx * gx + gy * gy;
+        const invLen = lenSq > 1e-8 ? -1 / Math.sqrt(lenSq) : -1e4;
+        normalX[index] = gx * invLen;
+        normalY[index] = gy * invLen;
+      }
+    }
+
+    if (distance !== signed) {
+      for (let x = rx0; x < rx1; x++) {
+        distance[rowOffset + x] = (signed[rowOffset + x] ?? 0) * pixelsPerTexel;
+      }
     }
   }
   return { width, height, distance, normalX, normalY };
@@ -1303,92 +1144,465 @@ export function buildSignedDistances(
   height: number,
   rect: PixelRect,
   reach: number,
+  target?: Float32Array,
 ): Float32Array {
   const total = width * height;
-  const seeds = findSeedsRect(mask, width, height, rect);
-  const nearest = findNearestSeedTexelsRect(seeds.hasSeed, width, height, rect);
-  const signed = new Float32Array(total).fill(-reach);
+  const signed = (target?.length === total ? target : new Float32Array(total)).fill(-reach);
+  const columns = rect.x1 - rect.x0;
+  const rows = rect.y1 - rect.y0;
+  if (columns <= 0 || rows <= 0) {
+    return signed;
+  }
+
+  const area = columns * rows;
+  const { seedBits, seedX, seedY, seedRow, last, vertices, vertexVal, bounds } = getSdfBuffers(area, columns, rows);
+  const seedCount = findSeedsRect(mask, width, height, rect, signed, reach, seedBits, seedX, seedY);
+  if (seedCount === 0 || reach <= 0) {
+    return signed;
+  }
+
+  // Pass 1: successive seeds split a column at their midpoint. Fill only
+  // their reachable rows, retaining the upper seed on a tie. Zero means
+  // unreachable, so the stored local row is one-based.
+  last.fill(-1, 0, columns);
+  const limit = Math.floor(reach + 2);
+  for (let ly = 0; ly < rows; ly++) {
+    const bitRow = ly * columns;
+    for (let column = 0; column < columns; column++) {
+      if (((seedBits[bitRow + column] ?? 0) & CenterSeed) === 0) {
+        continue;
+      }
+      const previous = last[column] ?? -1;
+      last[column] = ly;
+      const mid = previous < 0 ? -1 : (ly + previous) >> 1;
+      if (previous >= 0) {
+        const end = Math.min(mid, previous + limit);
+        const stored = previous + 1;
+        for (let k = previous + 1; k <= end; k++) {
+          seedRow[k * columns + column] = stored;
+        }
+      }
+      const stored = ly + 1;
+      const start = Math.max(mid + 1, ly - limit);
+      for (let k = start; k <= ly; k++) {
+        seedRow[k * columns + column] = stored;
+      }
+    }
+  }
+  const lastRow = rows - 1;
+  for (let column = 0; column < columns; column++) {
+    const previous = last[column] ?? -1;
+    if (previous < 0) {
+      continue;
+    }
+    const end = Math.min(lastRow, previous + limit);
+    const stored = previous + 1;
+    for (let k = previous + 1; k <= end; k++) {
+      seedRow[k * columns + column] = stored;
+    }
+  }
+
+  // Pass 2 + refinement: lower envelope of parabolas (x - q)^2 + dy(q)^2 along each row,
+  // then exact subpixel refinement over occupied 3x3 neighbor seeds.
   const reachSq = reach * reach;
   const coarseLimitSq = (reach + 2) * (reach + 2);
-  const hasSeed = seeds.hasSeed;
-  const seedX = seeds.x;
-  const seedY = seeds.y;
+  const offsets = new Int32Array([-columns - 1, -columns, -columns + 1, -1, 0, 1, columns - 1, columns, columns + 1]);
+  const nx = NeighborXScratch;
+  const ndySq = NeighborDySqScratch;
+  const rx0 = rect.x0;
+  const ry0 = rect.y0;
+  const rx1Last = rect.x1 - 1;
 
-  for (let y = rect.y0; y < rect.y1; y++) {
+  for (let row = 0; row < rows; row++) {
+    const seedRowBase = row * columns;
+    let count = 0;
+    for (let column = 0; column < columns; column++) {
+      const found = (seedRow[seedRowBase + column] ?? 0) - 1;
+      if (found < 0) {
+        continue;
+      }
+      const dy = found - row;
+      const curVal = dy * dy + column * column;
+      while (count > 0) {
+        const previous = vertices[count - 1] ?? 0;
+        const crossing = (curVal - (vertexVal[count - 1] ?? 0)) / (2 * (column - previous));
+        if (crossing > (bounds[count - 1] ?? Number.NEGATIVE_INFINITY)) {
+          bounds[count] = crossing;
+          break;
+        }
+        count--;
+      }
+      if (count === 0) {
+        bounds[0] = Number.NEGATIVE_INFINITY;
+      }
+      vertices[count] = column;
+      vertexVal[count] = curVal;
+      count++;
+      bounds[count] = Number.POSITIVE_INFINITY;
+    }
+    if (count === 0) {
+      continue;
+    }
+
+    const y = ry0 + row;
     const rowOffset = y * width;
-    const py = y + 0.5;
-    for (let x = rect.x0; x < rect.x1; x++) {
-      const index = rowOffset + x;
-      const side = (mask[index] ?? 0) >= Inside ? 1 : -1;
-      const seedTexel = nearest[index] ?? -1;
-      if (seedTexel < 0) {
-        signed[index] = side * reach;
+
+    for (let vertex = 0; vertex < count; vertex++) {
+      const column = vertices[vertex] ?? 0;
+      const centerX = rx0 + column;
+      const foundLocalY = (seedRow[seedRowBase + column] ?? 0) - 1;
+      const dy = foundLocalY - row;
+      const span = Math.floor(Math.sqrt(coarseLimitSq - dy * dy));
+      const x0 = Math.max(rx0, rx0 + Math.floor(bounds[vertex] ?? 0) + 1, centerX - span);
+      const x1 = Math.min(rx1Last, rx0 + Math.floor(bounds[vertex + 1] ?? 0), centerX + span);
+      if (x0 > x1) {
         continue;
       }
-      const centerX = seedTexel % width;
-      const centerY = (seedTexel - centerX) / width;
-      const cdx = centerX - x;
-      const cdy = centerY - y;
-      if (cdx * cdx + cdy * cdy > coarseLimitSq) {
-        signed[index] = side * reach;
+      const localCenter = foundLocalY * columns + column;
+      const neighbors = seedBits[localCenter] ?? 0;
+      let n = 0;
+      for (let bits = neighbors; bits; bits &= bits - 1) {
+        const neighbor = 31 - Math.clz32(bits & -bits);
+        const sIndex = localCenter + (offsets[neighbor] ?? 0);
+        const syDelta = dy + (NeighborDy[neighbor] ?? 0) + (seedY[sIndex] ?? 0) / SeedFixedPoint;
+        const dySq = syDelta * syDelta;
+        if (dySq < reachSq) {
+          nx[n] = centerX + 0.5 + (NeighborDx[neighbor] ?? 0) + (seedX[sIndex] ?? 0) / SeedFixedPoint;
+          ndySq[n] = dySq;
+          n++;
+        }
+      }
+      if (n === 0) {
         continue;
       }
-      const px = x + 0.5;
-      let bestSq = reachSq;
-      const sy0 = centerY > 0 ? centerY - 1 : 0;
-      const sy1 = centerY + 1 < height ? centerY + 1 : height - 1;
-      const sx0 = centerX > 0 ? centerX - 1 : 0;
-      const sx1 = centerX + 1 < width ? centerX + 1 : width - 1;
-      for (let sy = sy0; sy <= sy1; sy++) {
-        const sRow = sy * width;
-        for (let sx = sx0; sx <= sx1; sx++) {
-          const sIndex = sRow + sx;
-          if (!hasSeed[sIndex]) {
-            continue;
+
+      if (n === 5) {
+        const sx0 = nx[0] ?? 0;
+        const d0 = ndySq[0] ?? 0;
+        const sx1 = nx[1] ?? 0;
+        const d1 = ndySq[1] ?? 0;
+        const sx2 = nx[2] ?? 0;
+        const d2 = ndySq[2] ?? 0;
+        const sx3 = nx[3] ?? 0;
+        const d3 = ndySq[3] ?? 0;
+        const sx4 = nx[4] ?? 0;
+        const d4 = ndySq[4] ?? 0;
+        for (let x = x0; x <= x1; x++) {
+          const px = x + 0.5;
+          let dx = sx0 - px;
+          let bestSq = dx * dx + d0;
+          dx = sx1 - px;
+          let s = dx * dx + d1;
+          if (s < bestSq) {
+            bestSq = s;
           }
-          const dx = (seedX[sIndex] ?? 0) - px;
-          const dy = (seedY[sIndex] ?? 0) - py;
-          const dSq = dx * dx + dy * dy;
-          if (dSq < bestSq) {
-            bestSq = dSq;
+          dx = sx2 - px;
+          s = dx * dx + d2;
+          if (s < bestSq) {
+            bestSq = s;
+          }
+          dx = sx3 - px;
+          s = dx * dx + d3;
+          if (s < bestSq) {
+            bestSq = s;
+          }
+          dx = sx4 - px;
+          s = dx * dx + d4;
+          if (s < bestSq) {
+            bestSq = s;
+          }
+          if (bestSq < reachSq) {
+            const index = rowOffset + x;
+            signed[index] = (signed[index] ?? 0) > 0 ? Math.sqrt(bestSq) : -Math.sqrt(bestSq);
+          }
+        }
+      } else if (n === 6) {
+        const sx0 = nx[0] ?? 0;
+        const d0 = ndySq[0] ?? 0;
+        const sx1 = nx[1] ?? 0;
+        const d1 = ndySq[1] ?? 0;
+        const sx2 = nx[2] ?? 0;
+        const d2 = ndySq[2] ?? 0;
+        const sx3 = nx[3] ?? 0;
+        const d3 = ndySq[3] ?? 0;
+        const sx4 = nx[4] ?? 0;
+        const d4 = ndySq[4] ?? 0;
+        const sx5 = nx[5] ?? 0;
+        const d5 = ndySq[5] ?? 0;
+        for (let x = x0; x <= x1; x++) {
+          const px = x + 0.5;
+          let dx = sx0 - px;
+          let bestSq = dx * dx + d0;
+          dx = sx1 - px;
+          let s = dx * dx + d1;
+          if (s < bestSq) {
+            bestSq = s;
+          }
+          dx = sx2 - px;
+          s = dx * dx + d2;
+          if (s < bestSq) {
+            bestSq = s;
+          }
+          dx = sx3 - px;
+          s = dx * dx + d3;
+          if (s < bestSq) {
+            bestSq = s;
+          }
+          dx = sx4 - px;
+          s = dx * dx + d4;
+          if (s < bestSq) {
+            bestSq = s;
+          }
+          dx = sx5 - px;
+          s = dx * dx + d5;
+          if (s < bestSq) {
+            bestSq = s;
+          }
+          if (bestSq < reachSq) {
+            const index = rowOffset + x;
+            signed[index] = (signed[index] ?? 0) > 0 ? Math.sqrt(bestSq) : -Math.sqrt(bestSq);
+          }
+        }
+      } else {
+        for (let x = x0; x <= x1; x++) {
+          const px = x + 0.5;
+          let bestSq = reachSq;
+          for (let k = 0; k < n; k++) {
+            const dx = (nx[k] ?? 0) - px;
+            const dSq = dx * dx + (ndySq[k] ?? 0);
+            if (dSq < bestSq) {
+              bestSq = dSq;
+            }
+          }
+          if (bestSq < reachSq) {
+            const index = rowOffset + x;
+            signed[index] = (signed[index] ?? 0) > 0 ? Math.sqrt(bestSq) : -Math.sqrt(bestSq);
           }
         }
       }
-      signed[index] = side * (bestSq < reachSq ? Math.sqrt(bestSq) : reach);
     }
   }
 
   return signed;
 }
 
-interface Seeds {
-  readonly hasSeed: Uint8Array;
-  readonly x: Float32Array;
-  readonly y: Float32Array;
-}
-
 // Seeds are stored in fixed point, 1/16 texel, as in the shader.
 const SeedFixedPoint = 16;
+const CenterSeed = 1 << 4;
+
+function recordSeed(
+  lx: number,
+  ly: number,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  columns: number,
+  rows: number,
+  a: number,
+  aR: number,
+  aL: number,
+  aD: number,
+  aU: number,
+  xR: boolean,
+  xL: boolean,
+  xD: boolean,
+  xU: boolean,
+  seedBits: Uint16Array,
+  seedX: Int8Array,
+  seedY: Int8Array,
+) {
+  const gx = getCrossingSlope(xR, xL, a, aR, aL);
+  const gy = getCrossingSlope(xD, xU, a, aD, aU);
+  const scale = (Inside - a) / Math.max(gx * gx + gy * gy, 1e-6);
+  const offsetX = Math.min(1, Math.max(-1, gx * scale));
+  const offsetY = Math.min(1, Math.max(-1, gy * scale));
+  const maxLocalX = columns - 1;
+  const sy0 = ly > 0 ? ly - 1 : 0;
+  const sy1 = ly + 1 < rows ? ly + 1 : rows - 1;
+  for (let sy = sy0; sy <= sy1; sy++) {
+    const neighbor = sy * columns + lx;
+    const bits = 1 << ((ly - sy + 1) * 3);
+    if (lx > 0) {
+      seedBits[neighbor - 1] = (seedBits[neighbor - 1] ?? 0) | (bits << 2);
+    }
+    seedBits[neighbor] = (seedBits[neighbor] ?? 0) | (bits << 1);
+    if (lx < maxLocalX) {
+      seedBits[neighbor + 1] = (seedBits[neighbor + 1] ?? 0) | bits;
+    }
+  }
+  const localIndex = ly * columns + lx;
+  seedX[localIndex] = quantizedOffset(x, offsetX, width);
+  seedY[localIndex] = quantizedOffset(y, offsetY, height);
+}
 
 /** The `sdfSeed` shader: a subpixel point on the 0.5 isoline next to each texel where the isoline passes. */
-function findSeedsRect(mask: Float32Array, width: number, height: number, rect: PixelRect): Seeds {
-  const total = width * height;
-  const hasSeed = new Uint8Array(total);
-  const seedX = new Float32Array(total);
-  const seedY = new Float32Array(total);
+function findSeedsRect(
+  mask: Float32Array,
+  width: number,
+  height: number,
+  rect: PixelRect,
+  signed: Float32Array,
+  reach: number,
+  seedBits: Uint16Array,
+  seedX: Int8Array,
+  seedY: Int8Array,
+): number {
+  const columns = rect.x1 - rect.x0;
+  const rows = rect.y1 - rect.y0;
   const maxX = width - 1;
   const maxY = height - 1;
+  const rx0 = rect.x0;
+  const rx1 = rect.x1;
+  const ry0 = rect.y0;
+  const ry1 = rect.y1;
+  const ix0 = Math.max(rx0, 1);
+  const ix1 = Math.min(rx1, maxX);
+  let seedCount = 0;
 
-  for (let y = rect.y0; y < rect.y1; y++) {
+  for (let y = ry0; y < ry1; y++) {
+    const ly = y - ry0;
     const rowOffset = y * width;
     const hasUp = y > 0;
     const hasDown = y < maxY;
     const upOffset = (y - 1) * width;
     const downOffset = (y + 1) * width;
-    for (let x = rect.x0; x < rect.x1; x++) {
+
+    if (hasUp && hasDown && ix1 > ix0) {
+      if (rx0 === 0) {
+        const a = mask[rowOffset] ?? 0;
+        const inside = a >= Inside;
+        if (inside) {
+          signed[rowOffset] = reach;
+        }
+        const aR = maxX > 0 ? (mask[rowOffset + 1] ?? 0) : 0;
+        const aD = mask[downOffset] ?? 0;
+        const aU = mask[upOffset] ?? 0;
+        const xR = aR >= Inside !== inside;
+        const xL = inside;
+        const xD = aD >= Inside !== inside;
+        const xU = aU >= Inside !== inside;
+        if (xR || xL || xD || xU) {
+          recordSeed(
+            0,
+            ly,
+            0,
+            y,
+            width,
+            height,
+            columns,
+            rows,
+            a,
+            aR,
+            0,
+            aD,
+            aU,
+            xR,
+            xL,
+            xD,
+            xU,
+            seedBits,
+            seedX,
+            seedY,
+          );
+          seedCount++;
+        }
+      }
+
+      let aL = mask[rowOffset + ix0 - 1] ?? 0;
+      let inL = aL >= Inside;
+      let a = mask[rowOffset + ix0] ?? 0;
+      let inside = a >= Inside;
+      for (let x = ix0; x < ix1; x++) {
+        const index = rowOffset + x;
+        if (inside) {
+          signed[index] = reach;
+        }
+        const aR = mask[index + 1] ?? 0;
+        const inR = aR >= Inside;
+        const aD = mask[downOffset + x] ?? 0;
+        const aU = mask[upOffset + x] ?? 0;
+        if (inR !== inside || inL !== inside || aD >= Inside !== inside || aU >= Inside !== inside) {
+          recordSeed(
+            x - rx0,
+            ly,
+            x,
+            y,
+            width,
+            height,
+            columns,
+            rows,
+            a,
+            aR,
+            aL,
+            aD,
+            aU,
+            inR !== inside,
+            inL !== inside,
+            aD >= Inside !== inside,
+            aU >= Inside !== inside,
+            seedBits,
+            seedX,
+            seedY,
+          );
+          seedCount++;
+        }
+        aL = a;
+        inL = inside;
+        a = aR;
+        inside = inR;
+      }
+
+      if (rx1 === width && maxX >= ix1) {
+        const index = rowOffset + maxX;
+        const aEdge = mask[index] ?? 0;
+        const inEdge = aEdge >= Inside;
+        if (inEdge) {
+          signed[index] = reach;
+        }
+        const aLeft = maxX > 0 ? (mask[index - 1] ?? 0) : 0;
+        const aD = mask[downOffset + maxX] ?? 0;
+        const aU = mask[upOffset + maxX] ?? 0;
+        const xR = inEdge;
+        const xL = aLeft >= Inside !== inEdge;
+        const xD = aD >= Inside !== inEdge;
+        const xU = aU >= Inside !== inEdge;
+        if (xR || xL || xD || xU) {
+          recordSeed(
+            maxX - rx0,
+            ly,
+            maxX,
+            y,
+            width,
+            height,
+            columns,
+            rows,
+            aEdge,
+            0,
+            aLeft,
+            aD,
+            aU,
+            xR,
+            xL,
+            xD,
+            xU,
+            seedBits,
+            seedX,
+            seedY,
+          );
+          seedCount++;
+        }
+      }
+      continue;
+    }
+
+    for (let x = rx0; x < rx1; x++) {
       const index = rowOffset + x;
       const a = mask[index] ?? 0;
       const inside = a >= Inside;
+      if (inside) {
+        signed[index] = reach;
+      }
       const aR = x < maxX ? (mask[index + 1] ?? 0) : 0;
       const aL = x > 0 ? (mask[index - 1] ?? 0) : 0;
       const aD = hasDown ? (mask[downOffset + x] ?? 0) : 0;
@@ -1400,17 +1614,32 @@ function findSeedsRect(mask: Float32Array, width: number, height: number, rect: 
       if (!(xR || xL || xD || xU)) {
         continue;
       }
-      const gx = getCrossingSlope(xR, xL, a, aR, aL);
-      const gy = getCrossingSlope(xD, xU, a, aD, aU);
-      const scale = (Inside - a) / Math.max(gx * gx + gy * gy, 1e-6);
-      const offsetX = Math.min(1, Math.max(-1, gx * scale));
-      const offsetY = Math.min(1, Math.max(-1, gy * scale));
-      hasSeed[index] = 1;
-      seedX[index] = quantize(Math.min(width, Math.max(0, x + 0.5 + offsetX)));
-      seedY[index] = quantize(Math.min(height, Math.max(0, y + 0.5 + offsetY)));
+      recordSeed(
+        x - rx0,
+        ly,
+        x,
+        y,
+        width,
+        height,
+        columns,
+        rows,
+        a,
+        aR,
+        aL,
+        aD,
+        aU,
+        xR,
+        xL,
+        xD,
+        xU,
+        seedBits,
+        seedX,
+        seedY,
+      );
+      seedCount++;
     }
   }
-  return { hasSeed, x: seedX, y: seedY };
+  return seedCount;
 }
 
 function getCrossingSlope(crossesNext: boolean, crossesPrevious: boolean, a: number, next: number, previous: number) {
@@ -1420,99 +1649,8 @@ function getCrossingSlope(crossesNext: boolean, crossesPrevious: boolean, a: num
   return crossesPrevious ? a - previous : 0.5 * (next - previous);
 }
 
-function quantize(value: number) {
-  return Math.floor(value * SeedFixedPoint + 0.5) / SeedFixedPoint;
-}
-
-/**
- * For every texel in `rect`, the index of the nearest seed texel (by texel centers), or -1 without seeds.
- * Exact Euclidean distance transform with argmin (Felzenszwalb and Huttenlocher, 2012).
- */
-function findNearestSeedTexelsRect(hasSeed: Uint8Array, width: number, height: number, rect: PixelRect) {
-  const columns = rect.x1 - rect.x0;
-  const rows = rect.y1 - rect.y0;
-  const nearest = new Int32Array(width * height).fill(-1);
-  if (columns <= 0 || rows <= 0) {
-    return nearest;
-  }
-
-  // Pass 1: the nearest seed row in each column.
-  const seedRow = new Int32Array(columns * rows);
-  const last = new Int32Array(columns).fill(-1);
-  for (let row = 0; row < rows; row++) {
-    const sourceRow = (rect.y0 + row) * width + rect.x0;
-    const targetRow = row * columns;
-    for (let column = 0; column < columns; column++) {
-      if (hasSeed[sourceRow + column]) {
-        last[column] = row;
-      }
-      seedRow[targetRow + column] = last[column] ?? -1;
-    }
-  }
-  last.fill(-1);
-  for (let row = rows - 1; row >= 0; row--) {
-    const sourceRow = (rect.y0 + row) * width + rect.x0;
-    const targetRow = row * columns;
-    for (let column = 0; column < columns; column++) {
-      if (hasSeed[sourceRow + column]) {
-        last[column] = row;
-      }
-      const index = targetRow + column;
-      const above = seedRow[index] ?? -1;
-      const below = last[column] ?? -1;
-      if (below >= 0 && (above < 0 || below - row < row - above)) {
-        seedRow[index] = below;
-      }
-    }
-  }
-
-  // Pass 2: the lower envelope of the parabolas (x − q)² + dy(q)² along each row.
-  const cost = new Float64Array(columns);
-  const vertices = new Int32Array(columns);
-  const bounds = new Float64Array(columns + 1);
-  for (let row = 0; row < rows; row++) {
-    let count = 0;
-    for (let column = 0; column < columns; column++) {
-      const found = seedRow[row * columns + column] ?? -1;
-      cost[column] = found < 0 ? Number.POSITIVE_INFINITY : (found - row) ** 2;
-      if (found < 0) {
-        continue;
-      }
-      while (count > 0) {
-        const previous = vertices[count - 1] ?? 0;
-        const crossing = getParabolaCrossing(cost, previous, column);
-        if (crossing > (bounds[count - 1] ?? Number.NEGATIVE_INFINITY)) {
-          bounds[count] = crossing;
-          break;
-        }
-        count--;
-      }
-      if (count === 0) {
-        bounds[0] = Number.NEGATIVE_INFINITY;
-      }
-      vertices[count] = column;
-      count++;
-      bounds[count] = Number.POSITIVE_INFINITY;
-    }
-    if (count === 0) {
-      continue;
-    }
-    let vertex = 0;
-    for (let column = 0; column < columns; column++) {
-      while ((bounds[vertex + 1] ?? Number.POSITIVE_INFINITY) < column) {
-        vertex++;
-      }
-      const seedColumn = vertices[vertex] ?? 0;
-      const found = seedRow[row * columns + seedColumn] ?? 0;
-      nearest[(rect.y0 + row) * width + rect.x0 + column] = (rect.y0 + found) * width + rect.x0 + seedColumn;
-    }
-  }
-  return nearest;
-}
-
-function getParabolaCrossing(cost: Float64Array, previous: number, current: number) {
-  return (
-    ((cost[current] ?? 0) + current * current - ((cost[previous] ?? 0) + previous * previous)) /
-    (2 * (current - previous))
-  );
+function quantizedOffset(pixel: number, offset: number, size: number) {
+  const center = pixel + 0.5;
+  const position = Math.min(size, Math.max(0, center + offset));
+  return Math.floor(position * SeedFixedPoint + 0.5) - center * SeedFixedPoint;
 }

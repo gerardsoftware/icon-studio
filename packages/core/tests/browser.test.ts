@@ -1,19 +1,16 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { MessageChannel } from 'node:worker_threads';
 
 import { BuildManifestFileName, SharpImageEngine } from '@icon-studio/core';
 import type { IconConfigV1 } from '@icon-studio/core';
 import {
   buildIconsInMemory,
-  connectRasterizer,
-  createPixelImageEngine,
+  createBrowserImageEngine,
   decodePng,
   encodePng,
   inspectPng,
   resolveRecipeFromMemory,
-  serveRasterizer,
   writeDocument,
 } from '@icon-studio/core/browser';
 import { Effect } from 'effect';
@@ -118,50 +115,7 @@ describe('encodePng', () => {
   });
 });
 
-describe('rasterizer bridge, SVG namespace and data URL errors', () => {
-  it('transfers owned buffers directly and copies buffers from rasterizers without explicit ownership', async () => {
-    const owned = new Uint8ClampedArray(16);
-    owned.set([10, 20, 30, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    const channel1 = new MessageChannel();
-    const stopOwned = serveRasterizer(channel1.port1, {
-      ownsBuffer: true,
-      rasterizeSvg: async () => ({ width: 2, height: 2, data: owned }),
-      measureImage: async () => ({ width: 2, height: 2 }),
-    });
-    try {
-      const client = connectRasterizer(channel1.port2);
-      const received = await client.rasterizeSvg('<svg/>', 2, 2);
-      // Owned buffer is detached after direct zero-copy transfer.
-      expect(owned.byteLength).toBe(0);
-      expect([...received.data.subarray(0, 4)]).toEqual([10, 20, 30, 255]);
-    } finally {
-      stopOwned();
-      channel1.port1.close();
-      channel1.port2.close();
-    }
-
-    // A rasterizer that caches/reuses its buffer without `ownsBuffer: true` must succeed on repeated calls.
-    const cached = new Uint8ClampedArray(16);
-    cached.set([40, 50, 60, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    const channel2 = new MessageChannel();
-    const stopCached = serveRasterizer(channel2.port1, {
-      rasterizeSvg: async () => ({ width: 2, height: 2, data: cached }),
-      measureImage: async () => ({ width: 2, height: 2 }),
-    });
-    try {
-      const client = connectRasterizer(channel2.port2);
-      const first = await client.rasterizeSvg('<svg/>', 2, 2);
-      const second = await client.rasterizeSvg('<svg/>', 2, 2);
-      expect(cached.byteLength).toBe(16);
-      expect([...first.data.subarray(0, 4)]).toEqual([40, 50, 60, 255]);
-      expect([...second.data.subarray(0, 4)]).toEqual([40, 50, 60, 255]);
-    } finally {
-      stopCached();
-      channel2.port1.close();
-      channel2.port2.close();
-    }
-  });
-
+describe('SVG namespace and data URL errors', () => {
   it('adds xmlns to the parsed root <svg>, ignoring leading comments and data-xmlns attributes', () => {
     const input = '<!-- <svg> --><svg data-xmlns="fake" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>';
     expect(ensureSvgNamespace(input)).toBe(
@@ -215,7 +169,7 @@ describe('buildIconsInMemory', () => {
   );
 
   it(
-    'builds every default target from in-memory files through a message-port rasterizer',
+    'builds every default target from in-memory files with the shared browser engine',
     async () => {
       const config: IconConfigV1 = {
         schemaVersion: 1,
@@ -228,65 +182,56 @@ describe('buildIconsInMemory', () => {
           ],
         },
       };
-      // The main thread side rasterizes SVG; the other end does all pixel math in TypeScript, as a worker would.
-      const channel = new MessageChannel();
-      const stopServing = serveRasterizer(channel.port1, SharpImageEngine);
-      try {
-        const resolved = await Effect.runPromise(
-          resolveRecipeFromMemory(
-            JSON.stringify(config),
-            new Map<string, string | Uint8Array>([
-              ['project/art/symbol.svg', GlyphSvg],
-              ['project/art/accent.svg', new TextEncoder().encode(RingSvg)],
-            ]),
-            { recipePath: 'project/icon.json' },
-          ),
-        );
-        const imageEngine = createPixelImageEngine(connectRasterizer(channel.port2));
-        const { manifest, files, zip } = await Effect.runPromise(buildIconsInMemory({ resolved, imageEngine }));
+      const resolved = await Effect.runPromise(
+        resolveRecipeFromMemory(
+          JSON.stringify(config),
+          new Map<string, string | Uint8Array>([
+            ['project/art/symbol.svg', GlyphSvg],
+            ['project/art/accent.svg', new TextEncoder().encode(RingSvg)],
+          ]),
+          { recipePath: 'project/icon.json' },
+        ),
+      );
+      const imageEngine = createBrowserImageEngine();
+      const { manifest, files, zip } = await Effect.runPromise(buildIconsInMemory({ resolved, imageEngine }));
 
-        expect(new Set(manifest.artifacts.map((artifact) => artifact.target))).toEqual(
-          new Set(['web', 'pwa', 'android', 'ios', 'windows', 'macos']),
-        );
-        expect([...files.keys()].toSorted()).toEqual(manifest.artifacts.map((artifact) => artifact.path).toSorted());
+      expect(new Set(manifest.artifacts.map((artifact) => artifact.target))).toEqual(
+        new Set(['web', 'pwa', 'android', 'ios', 'windows', 'macos']),
+      );
+      expect([...files.keys()].toSorted()).toEqual(manifest.artifacts.map((artifact) => artifact.path).toSorted());
 
-        expect(files.has(BuildManifestFileName)).toBe(false);
-        const archived = unzipSync(zip);
-        expect(Object.keys(archived).toSorted()).toEqual([...files.keys()].toSorted());
-        for (const [file, bytes] of files) {
-          expect(archived[file], file).toEqual(bytes);
-        }
-
-        for (const artifact of manifest.artifacts) {
-          const bytes = files.get(artifact.path) ?? new Uint8Array();
-          expect(bytes.length, artifact.path).toBe(artifact.bytes);
-          expect(createHash('sha256').update(bytes).digest('hex'), artifact.path).toBe(artifact.sha256);
-          if (artifact.format === 'png' && artifact.alpha === 'opaque') {
-            expect(await Effect.runPromise(inspectPng(bytes)), artifact.path).toMatchObject({
-              hasAlpha: false,
-              isOpaque: true,
-              width: artifact.width,
-            });
-          }
-        }
-
-        const iosPngs = manifest.artifacts.filter((artifact) => artifact.target === 'ios' && artifact.format === 'png');
-        expect(iosPngs.length).toBeGreaterThan(0);
-        expect(iosPngs.every((artifact) => artifact.alpha === 'opaque')).toBe(true);
-
-        const round = files.get('android/res/mipmap-xxxhdpi/ic_launcher_round.png') ?? new Uint8Array();
-        const roundInspection = await Effect.runPromise(inspectPng(round));
-        expect(roundInspection.cornerAlpha).toEqual([0, 0, 0, 0]);
-        expect(
-          decodePng(round).data[
-            (roundInspection.width * (roundInspection.height / 2) + roundInspection.width / 2) * 4 + 3
-          ],
-        ).toBe(255);
-      } finally {
-        stopServing();
-        channel.port1.close();
-        channel.port2.close();
+      expect(files.has(BuildManifestFileName)).toBe(false);
+      const archived = unzipSync(zip);
+      expect(Object.keys(archived).toSorted()).toEqual([...files.keys()].toSorted());
+      for (const [file, bytes] of files) {
+        expect(archived[file], file).toEqual(bytes);
       }
+
+      for (const artifact of manifest.artifacts) {
+        const bytes = files.get(artifact.path) ?? new Uint8Array();
+        expect(bytes.length, artifact.path).toBe(artifact.bytes);
+        expect(createHash('sha256').update(bytes).digest('hex'), artifact.path).toBe(artifact.sha256);
+        if (artifact.format === 'png' && artifact.alpha === 'opaque') {
+          expect(await Effect.runPromise(inspectPng(bytes)), artifact.path).toMatchObject({
+            hasAlpha: false,
+            isOpaque: true,
+            width: artifact.width,
+          });
+        }
+      }
+
+      const iosPngs = manifest.artifacts.filter((artifact) => artifact.target === 'ios' && artifact.format === 'png');
+      expect(iosPngs.length).toBeGreaterThan(0);
+      expect(iosPngs.every((artifact) => artifact.alpha === 'opaque')).toBe(true);
+
+      const round = files.get('android/res/mipmap-xxxhdpi/ic_launcher_round.png') ?? new Uint8Array();
+      const roundInspection = await Effect.runPromise(inspectPng(round));
+      expect(roundInspection.cornerAlpha).toEqual([0, 0, 0, 0]);
+      expect(
+        decodePng(round).data[
+          (roundInspection.width * (roundInspection.height / 2) + roundInspection.width / 2) * 4 + 3
+        ],
+      ).toBe(255);
     },
     Slow,
   );
@@ -319,7 +264,7 @@ describe('browser entry', () => {
 
     expect(visited.size).toBeGreaterThan(20);
     expect([...external].filter((specifier) => specifier.startsWith('node:') || specifier === 'sharp')).toEqual([]);
-    expect([...external].toSorted()).toEqual(['effect', 'fflate']);
+    expect([...external].toSorted()).toEqual(['@open-pencil/canvaskit', 'effect', 'fflate']);
   });
 });
 

@@ -1,5 +1,5 @@
 import { useBlocker, useLocation, useNavigate } from '@tanstack/react-router';
-import { useCallback, useEffect, useEffectEvent, useRef, useState } from 'react';
+import { useEffect, useEffectEvent, useRef, useState } from 'react';
 
 import type { StageTab } from '#components/stage';
 import type { StudioEngine } from '#engine/studio-engine';
@@ -8,7 +8,8 @@ import { openProjectLibrary, projectThumbnail } from '#studio/projects';
 import type { ProjectLibrary } from '#studio/projects';
 import { projectConfig } from '#studio/variants';
 import { openSnapshot, SharePrefix } from '#studio/share';
-import { createStudioState, studioReducer } from '#studio/state';
+import { clearHistory, createStudioState, studioReducer } from '#studio/state';
+import { useStudioDocument } from '#studio/use-pencil-scene';
 import type { StudioAction, StudioState } from '#studio/state';
 
 export interface StudioLocation {
@@ -33,7 +34,7 @@ export function useWorkspace(
 ) {
   const navigate = useNavigate();
   const [library, setLibrary] = useState<ProjectLibrary | null>(null);
-  const [state, setState] = useState(() => createStudioState(DefaultPreset));
+  const { state, setState, dispatch } = useStudioDocument(DefaultPreset);
   const [saved, setSaved] = useState<SavedDocument>({
     config: state.config,
     files: state.files,
@@ -52,7 +53,6 @@ export function useWorkspace(
       state.files !== saved.files ||
       state.locked !== saved.locked ||
       state.guides !== saved.guides);
-  const dispatch = useCallback((action: StudioAction) => setState((current) => studioReducer(current, action)), []);
 
   useEffect(() => {
     let active = true;
@@ -119,7 +119,7 @@ export function useWorkspace(
     return () => {
       active = false;
     };
-  }, [library, id, saved.id, report]);
+  }, [library, id, saved.id, report, setState]);
 
   const blocker = useBlocker({
     withResolver: true,
@@ -138,7 +138,7 @@ export function useWorkspace(
     }
     const blank = createStudioState(DefaultPreset);
     const next = studioReducer(home ? blank : state, action);
-    setState(home ? { ...next, past: [] } : next);
+    setState(home ? clearHistory(next) : next);
     const baseline = action.type === 'load-preset' && action.preset === DefaultPreset ? next : blank;
     setSaved({ config: baseline.config, files: baseline.files });
     setProjectKey((key) => key + 1);

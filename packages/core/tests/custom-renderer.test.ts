@@ -52,9 +52,7 @@ describe('custom renderers', () => {
       buildDefinition({ recipe: recipePath }, { dir: outDir, renderer, only: targets }),
     );
     const resolved = await Effect.runPromise(Resolve);
-    const memory = await Effect.runPromise(
-      buildIconsInMemory({ resolved, imageEngine: SharpImageEngine, renderer, targets }),
-    );
+    const memory = await Effect.runPromise(buildIconsInMemory({ resolved, renderer, targets }));
 
     expect(disk.manifest.renderer).toEqual(renderer.info);
     expect(memory.manifest.renderer).toEqual(renderer.info);
@@ -62,7 +60,8 @@ describe('custom renderers', () => {
     const bytes = await readFile(path.join(outDir, favicon));
     expect(centerPixel(await readFile(outPath))).toEqual([226, 6, 67, 255]);
     expect(centerPixel(bytes)).toEqual([226, 6, 67, 255]);
-    expect(memory.files.get(favicon)).toEqual(new Uint8Array(bytes));
+    // The two PNG codecs may compress differently. Compare decoded edges and alpha.
+    expect(decodePng(memory.files.get(favicon) ?? new Uint8Array()).data).toEqual(decodePng(bytes).data);
     expect(new TextDecoder().decode(memory.files.get('web/favicon.svg'))).toContain('linearGradient');
   });
 
@@ -103,6 +102,29 @@ describe('custom renderers', () => {
     const other = await Effect.runPromise(createRendererSession(SharpImageEngine).renderVariant(variant));
     expect(other.cached).toBe(false);
     expect(centerPixel(other.png)).not.toEqual(centerPixel(one.png));
+  });
+
+  it('does not retain oversized backing buffers or repopulate a cleared session from pending work', async () => {
+    const variant = deriveRenderVariant(await Effect.runPromise(Resolve), { size: 32 });
+    const png = (await DiscRenderer.renderPng(variant.recipe, variant, SharpImageEngine)).slice();
+    const large = new Uint8Array(new ArrayBuffer(png.byteLength + 1), 0, png.length);
+    large.set(png);
+    let calls = 0;
+    const session = createRendererSession(
+      SharpImageEngine,
+      {
+        ...DiscRenderer,
+        renderPng: async () => (++calls === 1 ? large : png),
+      },
+      { maxCacheBytes: png.buffer.byteLength },
+    );
+    const render = () => Effect.runPromise(session.renderVariant(variant));
+    await render();
+    const pending = render();
+    session.clearCache?.();
+    expect((await pending).cached).toBe(false);
+    expect((await render()).cached).toBe(false);
+    expect((await render()).cached).toBe(true);
   });
 
   it('reports renderer failures, discards invalid sizes and allows a later retry', async () => {

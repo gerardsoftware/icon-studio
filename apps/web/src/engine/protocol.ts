@@ -1,17 +1,43 @@
-// Messages between the studio and its render worker. They share the worker's port with the rasterizer bridge,
-// whose messages use their own `type` field, so every studio message carries a `kind` instead.
+// Messages between the studio and its render worker. Requests and responses share an id.
 
 import type { BuildManifest, EnclosurePolicy, TargetName, ValidationIssue } from '@icon-studio/core/browser';
 
 import type { FileContent } from '#studio/state';
 
-/** A recipe as JSON text, with the files its paths name. */
+/** Reference to a synced file set: reuse by ID, patch a synced base, or replace with a full snapshot. */
+export type SyncedFiles =
+  | { readonly mode: 'reuse'; readonly id: number }
+  | { readonly mode: 'replace'; readonly id: number; readonly files: ReadonlyMap<string, FileContent> }
+  | {
+      readonly mode: 'patch';
+      readonly id: number;
+      readonly baseId: number;
+      readonly set: ReadonlyArray<readonly [string, FileContent]>;
+      readonly remove: ReadonlyArray<string>;
+    };
+
+/** Reference to serialized recipe JSON synced with the worker: reuse by ID or store new text. */
+export type SyncedRecipe =
+  | { readonly mode: 'reuse'; readonly id: number }
+  | { readonly mode: 'set'; readonly id: number; readonly text: string };
+
+/** A recipe and its companion files as sent to the render worker. */
 export interface RecipeInput {
-  readonly recipe: string;
-  readonly files: ReadonlyMap<string, FileContent>;
+  readonly recipe: SyncedRecipe;
+  readonly files: SyncedFiles;
+  /** File-set IDs evicted from the main thread's sync table, dropped by the worker in lockstep. */
+  readonly dropFiles?: ReadonlyArray<number>;
+  /** Recipe IDs evicted from the main thread's sync table, dropped by the worker in lockstep. */
+  readonly dropRecipes?: ReadonlyArray<number>;
 }
 
+/** One-way control signal. Ending a drag may not require another preview. */
+export const DiscardDraft = 'discard-draft';
+export const MinPreviewSize = 256;
+
 export interface PreviewRequest {
+  /** Temporary lower-resolution transform frame. */
+  readonly draft?: boolean;
   readonly size: number;
   readonly enclosure: EnclosurePolicy;
   /** Crops the render to a circle, as Android round launchers do. */
@@ -61,6 +87,32 @@ export interface ExportResult {
   readonly warnings: ReadonlyArray<string>;
   readonly durationMs: number;
 }
+
+/** A standalone paint request has no recipe, so it never changes the synchronized document. */
+export interface ArtworkRequest {
+  readonly kind: 'artwork';
+  readonly id: number;
+  readonly svg: string;
+  readonly size: number;
+}
+
+export const MaxArtworkSize = 4096;
+
+export function isArtworkRequest(message: unknown): message is ArtworkRequest {
+  return (
+    hasKind(message, ArtworkKinds) &&
+    typeof message === 'object' &&
+    message !== null &&
+    'svg' in message &&
+    typeof message.svg === 'string' &&
+    'size' in message &&
+    typeof message.size === 'number' &&
+    Number.isInteger(message.size) &&
+    message.size > 0 &&
+    message.size <= MaxArtworkSize
+  );
+}
+const ArtworkKinds = new Set(['artwork']);
 
 export type EngineRequest =
   | { readonly kind: 'preview'; readonly id: number; readonly input: RecipeInput; readonly request: PreviewRequest }

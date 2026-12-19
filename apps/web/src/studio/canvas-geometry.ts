@@ -1,9 +1,23 @@
 // Pure geometry for the interactive canvas: where each layer sits on the artboard, which layer a point hits, and
 // how drags, corner handles and arrow keys change a layer's layout. Positions are fractions of the artboard
 // (0 to 1, origin top left); layouts use the recipe's units (`x`, `y` and `scale` in percent).
+//
+// Rotation, scaling, bounds and line snapping use OpenPencil's scene-graph math. Keylines (rings and diagonals),
+// equal spacing and snapping a handle's scale ratio are specific to icons and stay here.
 
 import type { ImageLayerSpec, LayerSpec } from '@icon-studio/core/browser';
+import {
+  computeBounds,
+  coordinateBounds,
+  degToRad,
+  transformedRectBounds,
+  visualBoundsToRect,
+} from '@open-pencil/scene-graph/geometry';
+import type { VisualBounds } from '@open-pencil/scene-graph/geometry';
+import Matrix from '@open-pencil/scene-graph/matrix';
+import type { Rect } from '@open-pencil/scene-graph/primitives';
 import type { Keylines } from '#studio/keylines';
+import { snapToLines } from '#studio/snap-lines';
 
 /** A layer's recipe layout with every value filled in. */
 export interface LayerTransform {
@@ -155,27 +169,18 @@ export function getLayerBox(transform: LayerTransform, size: ImageSize | null, i
   const frameHeight = fit.height * scale;
   const frameLeft = ArtboardCenter + transform.x / Percent - frameWidth / 2;
   const frameTop = ArtboardCenter + transform.y / Percent - frameHeight / 2;
+  const inkRect: Rect = {
+    x: frameLeft + ink.left * frameWidth,
+    y: frameTop + ink.top * frameHeight,
+    width: ink.width * frameWidth,
+    height: ink.height * frameHeight,
+  };
   if (transform.rotation) {
-    const offset = rotatePoint(
-      { x: (ink.left + ink.width / 2 - 0.5) * frameWidth, y: (ink.top + ink.height / 2 - 0.5) * frameHeight },
-      transform.rotation,
-    );
-    const { x, y } = rotatePoint({ x: 1, y: 0 }, transform.rotation);
-    const width = Math.abs(x) * ink.width * frameWidth + Math.abs(y) * ink.height * frameHeight;
-    const height = Math.abs(y) * ink.width * frameWidth + Math.abs(x) * ink.height * frameHeight;
-    return toBox(
-      frameLeft + frameWidth / 2 + offset.x - width / 2,
-      frameTop + frameHeight / 2 + offset.y - height / 2,
-      width,
-      height,
-    );
+    // The renderer turns the frame about its center.
+    const turn = Matrix.rotated(degToRad(transform.rotation), frameLeft + frameWidth / 2, frameTop + frameHeight / 2);
+    return fromBounds(transformedRectBounds(turn, inkRect));
   }
-  return toBox(
-    frameLeft + ink.left * frameWidth,
-    frameTop + ink.top * frameHeight,
-    ink.width * frameWidth,
-    ink.height * frameHeight,
-  );
+  return fromRect(inkRect);
 }
 
 /** The smallest box around `boxes`, or `null` when there are none. */
@@ -183,11 +188,7 @@ export function getUnionBox(boxes: ReadonlyArray<LayerBox>): LayerBox | null {
   if (boxes.length === 0) {
     return null;
   }
-  const left = Math.min(...boxes.map((box) => box.left));
-  const top = Math.min(...boxes.map((box) => box.top));
-  const right = Math.max(...boxes.map((box) => box.left + box.width));
-  const bottom = Math.max(...boxes.map((box) => box.top + box.height));
-  return toBox(left, top, right - left, bottom - top);
+  return fromRect(computeBounds(boxes.map(toRect)));
 }
 
 /** The topmost visible, inked item whose box contains `point`, or `null`. `items` are top first, as in the recipe. */
@@ -229,10 +230,10 @@ export function moveLayer(
     if (modifiers.lockAxis && locked[axis] === 0) {
       continue;
     }
-    const anchors = getAnchors(moved, axis);
+    const bounds = toRect(moved);
     const match =
-      findSnap(anchors, rulerPositions(snap, axis), threshold) ??
-      findSnap(anchors, getTargets(siblings, axis, moved, snap), threshold);
+      snapToLines(bounds, axis, rulerPositions(snap, axis), threshold) ??
+      snapToLines(bounds, axis, getTargets(siblings, axis, moved, snap), threshold);
     if (match) {
       snapped[axis] += match.shift;
       guides.push({ axis, position: match.position });
@@ -320,11 +321,8 @@ export function clampZoom(zoom: number): number {
 export function zoomAround(view: CanvasView, zoom: number, anchor: Point): CanvasView {
   const next = clampZoom(zoom);
   const ratio = next / view.zoom;
-  return {
-    zoom: next,
-    panX: anchor.x - (anchor.x - view.panX) * ratio,
-    panY: anchor.y - (anchor.y - view.panY) * ratio,
-  };
+  const pan = Matrix.mapPoint(Matrix.scaled(ratio, ratio, anchor.x, anchor.y), { x: view.panX, y: view.panY });
+  return { zoom: next, panX: pan.x, panY: pan.y };
 }
 
 /** Preserve inheritance on every axis the gesture left untouched. */
@@ -394,6 +392,18 @@ function toBox(left: number, top: number, width: number, height: number): LayerB
   return { left, top, width, height, centerX: left + width / 2, centerY: top + height / 2 };
 }
 
+function toRect(box: LayerBox): Rect {
+  return { x: box.left, y: box.top, width: box.width, height: box.height };
+}
+
+function fromRect(rect: Rect): LayerBox {
+  return toBox(rect.x, rect.y, rect.width, rect.height);
+}
+
+function fromBounds(bounds: VisualBounds): LayerBox {
+  return fromRect(visualBoundsToRect(bounds));
+}
+
 function translateBox(box: LayerBox, delta: Point): LayerBox {
   return toBox(box.left + delta.x, box.top + delta.y, box.width, box.height);
 }
@@ -438,8 +448,10 @@ export function placeGuide(
   siblings: ReadonlyArray<LayerBox>,
   options?: SnapOptions,
 ): SnapGuide {
+  const point = { x: axis === 'x' ? position : 0, y: axis === 'y' ? position : 0, width: 0, height: 0 };
   const match =
-    options && findSnap([position], getTargets(siblings, axis, toBox(0, 0, 1, 1), options), GuidePixels / options.size);
+    options &&
+    snapToLines(point, axis, getTargets(siblings, axis, toBox(0, 0, 1, 1), options), GuidePixels / options.size);
   return { axis, position: match?.position ?? Math.round(position * CanvasPoints) / CanvasPoints };
 }
 
@@ -533,20 +545,6 @@ function snapScale(box: LayerBox, ratio: number, options: SnapOptions, siblings:
   return best;
 }
 
-/** The closest anchor-to-target pair within the threshold: the shift that aligns them, and where they meet. */
-function findSnap(anchors: ReadonlyArray<number>, targets: ReadonlyArray<number>, threshold: number) {
-  let best: { shift: number; position: number } | null = null;
-  for (const anchor of anchors) {
-    for (const target of targets) {
-      const shift = target - anchor;
-      if (Math.abs(shift) <= threshold && (best === null || Math.abs(shift) < Math.abs(best.shift))) {
-        best = { shift, position: target };
-      }
-    }
-  }
-  return best;
-}
-
 function offsetTransform(start: LayerTransform, delta: Point, snapped = false): LayerTransform {
   const precision = snapped ? 10_000 : OffsetPrecision;
   return {
@@ -586,12 +584,18 @@ export function transformSelection(frame: SelectionFrame, transform: LayerTransf
   for (const member of frame.members.values()) {
     factor = Math.min(MaxLayerScale / member.scale, Math.max(MinLayerScale / member.scale, factor));
   }
+  // Scale each origin about the selection center, then move it with the selection.
+  const place = Matrix.multiply(
+    Matrix.translated(transform.x, transform.y),
+    Matrix.scaled(factor, factor, centerX, centerY),
+  );
   const layouts = new Map<number, LayerTransform>();
   for (const [index, member] of frame.members) {
+    const origin = Matrix.mapPoint(place, member);
     layouts.set(index, {
       ...member,
-      x: clampOffset(member.x + transform.x + (member.x - centerX) * (factor - 1)),
-      y: clampOffset(member.y + transform.y + (member.y - centerY) * (factor - 1)),
+      x: clampOffset(origin.x),
+      y: clampOffset(origin.y),
       scale: Math.min(MaxLayerScale, Math.max(MinLayerScale, member.scale * factor)),
     });
   }
@@ -605,24 +609,25 @@ export type CanvasCommand =
     }
   | { readonly type: 'rotate-selection'; readonly degrees: number; readonly absolute?: boolean };
 
-export function rotatePoint({ x, y }: Point, degrees: number) {
-  const angle = (degrees * Math.PI) / 180;
-  return { x: x * Math.cos(angle) - y * Math.sin(angle), y: x * Math.sin(angle) + y * Math.cos(angle) };
+/** Turns `point` by `degrees` about the origin, clockwise on screen. */
+export function rotatePoint({ x, y }: Point, degrees: number): Point {
+  return Matrix.mapPoint(Matrix.rotated(degToRad(degrees)), { x, y });
 }
 
 /** Rotate each source frame about the selection ink center. Its own origin may be in a transparent margin. */
 export function rotateSelection(frame: SelectionFrame, degrees: number) {
   const x = ((frame.pivot?.x ?? frame.box.centerX) - 0.5) * Percent;
   const y = ((frame.pivot?.y ?? frame.box.centerY) - 0.5) * Percent;
+  const turn = Matrix.rotated(degToRad(degrees), x, y);
   const rotated = new Map<number, LayerTransform>();
   for (const [index, member] of frame.members) {
-    const offset = rotatePoint({ x: member.x - x, y: member.y - y }, degrees);
+    const origin = Matrix.mapPoint(turn, member);
     const angle = (member.rotation ?? 0) + degrees;
     rotated.set(index, {
       ...member,
       rotation: Math.abs(angle) > 360 ? angle % 360 : angle,
-      x: adjustedOffset(member.x, x + offset.x - member.x, 10_000),
-      y: adjustedOffset(member.y, y + offset.y - member.y, 10_000),
+      x: adjustedOffset(member.x, origin.x - member.x, 10_000),
+      y: adjustedOffset(member.y, origin.y - member.y, 10_000),
     });
   }
   return rotated;
@@ -730,24 +735,18 @@ export function measureGaps(box: LayerBox, siblings: ReadonlyArray<LayerBox>) {
   });
 }
 
-export function projectInk(points: ReadonlyArray<Point>, frame: LayerBox, degrees: number) {
-  if (!points.length) {
-    return;
-  }
-  const { x: cos, y: sin } = rotatePoint({ x: 1, y: 0 }, degrees);
-  let left = Infinity,
-    top = Infinity,
-    right = -Infinity,
-    bottom = -Infinity;
-  for (const point of points) {
-    const dx = (point.x - 0.5) * frame.width;
-    const dy = (point.y - 0.5) * frame.height;
-    const x = frame.centerX + dx * cos - dy * sin;
-    const y = frame.centerY + dx * sin + dy * cos;
-    left = Math.min(left, x);
-    right = Math.max(right, x);
-    top = Math.min(top, y);
-    bottom = Math.max(bottom, y);
-  }
-  return toBox(left, top, right - left, bottom - top);
+/** The box around ink outline `points` (fractions of the art frame) once the frame turns `degrees` about its center. */
+export function projectInk(points: ReadonlyArray<Point>, frame: LayerBox, degrees: number): LayerBox | undefined {
+  const place = Matrix.multiply(
+    Matrix.rotated(degToRad(degrees), frame.centerX, frame.centerY),
+    Matrix.translated(frame.centerX - frame.width / 2, frame.centerY - frame.height / 2),
+    Matrix.scaled(frame.width, frame.height),
+  );
+  const bounds = coordinateBounds(
+    Matrix.mapPoints(
+      place,
+      points.flatMap((point) => [point.x, point.y]),
+    ),
+  );
+  return bounds ? fromBounds(bounds) : undefined;
 }

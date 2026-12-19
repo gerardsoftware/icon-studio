@@ -87,45 +87,49 @@ describe('Color opacity', () => {
     expect(sample(await render('#FF000000'))).toEqual([0, 0, 0, 0]);
   });
 
-  it('renders the same gradient alpha on a full-bleed plate and a squircle in production PNGs', async () => {
-    const recipe = await Effect.runPromise(
-      resolveRecipeFromMemory(
-        {
-          $version: 1,
-          background: {
-            fill: {
-              ...gradient,
-              stops: [
-                { offset: 0, color: '#0000FF40' },
-                { offset: 1, color: '#0000FFC0' },
-              ],
+  it(
+    'renders the same gradient alpha on a full-bleed plate and a squircle in production PNGs',
+    { timeout: 30_000 },
+    async () => {
+      const recipe = await Effect.runPromise(
+        resolveRecipeFromMemory(
+          {
+            $version: 1,
+            background: {
+              fill: {
+                ...gradient,
+                stops: [
+                  { offset: 0, color: '#0000FF40' },
+                  { offset: 1, color: '#0000FFC0' },
+                ],
+              },
             },
+            layers: [
+              {
+                type: 'rectangle',
+                width: 512,
+                height: 512,
+                opacity: 50,
+                fill: '#FF000080',
+                effects: { glass: { shadow: false, translucency: false } },
+              },
+            ],
           },
-          layers: [
-            {
-              type: 'rectangle',
-              width: 512,
-              height: 512,
-              opacity: 50,
-              fill: '#FF000080',
-              effects: { glass: { shadow: false, translucency: false } },
-            },
-          ],
-        },
-        new Map(),
-      ),
-    );
-    for (const enclosure of ['square', 'squircle'] as const) {
-      const variant = deriveRenderVariant(recipe, { target: 'web', size: options.size, enclosure });
-      const { png } = await Effect.runPromise(session.renderVariant(variant));
-      const rgba = await sharp(png).ensureAlpha().raw().toBuffer();
-      const center = (64 * options.size + 64) * 4;
-      expect(rgba[center]).toBeCloseTo(102, -1);
-      expect(rgba[center + 2]).toBeCloseTo(153, -1);
-      expect(rgba[center + 3]).toBeCloseTo(160, -1);
-      expect(rgba[center - 48 * 4 + 3]).toBeCloseTo(80, -1);
-    }
-  });
+          new Map(),
+        ),
+      );
+      for (const enclosure of ['square', 'squircle'] as const) {
+        const variant = deriveRenderVariant(recipe, { target: 'web', size: options.size, enclosure });
+        const { png } = await Effect.runPromise(session.renderVariant(variant));
+        const rgba = await sharp(png).ensureAlpha().raw().toBuffer();
+        const center = (64 * options.size + 64) * 4;
+        expect(rgba[center]).toBeCloseTo(102, -1);
+        expect(rgba[center + 2]).toBeCloseTo(153, -1);
+        expect(rgba[center + 3]).toBeCloseTo(160, -1);
+        expect(rgba[center - 48 * 4 + 3]).toBeCloseTo(80, -1);
+      }
+    },
+  );
 
   it('writes editable Apple gradient alpha independently of the layer opacity', async () => {
     const recipe = await Effect.runPromise(

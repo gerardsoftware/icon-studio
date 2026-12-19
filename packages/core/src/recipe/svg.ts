@@ -39,6 +39,12 @@ export interface ValidatedSvg {
   readonly warnings: ReadonlyArray<string>;
 }
 
+/** Artwork prepared for paint. Padding is relative to the original width and height on each side. */
+export interface VectorArtwork {
+  readonly svg: ValidatedSvg;
+  readonly padding: number;
+}
+
 /** Ensures the parsed `<svg>` root carries an exact `xmlns` attribute so standalone image decoding works in browsers. */
 export function ensureSvgNamespace(svg: string): string {
   const xml = parseXmlDocument(svg);
@@ -892,7 +898,7 @@ function composeSilhouette(resolved: ResolvedRecipe, layers: ReadonlyArray<Plann
       }
       const box = getImageBox(layer, asset);
       return asset.kind === 'svg'
-        ? document.place(asset.svg, id, box)
+        ? document.place(asset.svg, id, box, asset.vector)
         : `<g transform="${getLayoutTransform(box.scale, box.x, box.y, box.rotation)}"><image width="${CanvasSize}" height="${CanvasSize}" href="${escapeAttribute(layer.src ?? '')}"/></g>`;
     })
     .join('');
@@ -964,7 +970,7 @@ function renderLayers(
         warnings.push(`favicon: layer "${label}" uses <style>; its CSS selectors apply to the whole composed SVG`);
       }
       const box = getImageBox(layer, asset);
-      return renderFilled(document.place(svg, id, box), layer.fill, id, document, box);
+      return renderFilled(document.place(svg, id, box, asset.vector), layer.fill, id, document, box);
     })();
     if (!glass) {
       return wrapPresentation(body, layer);
@@ -1249,7 +1255,8 @@ class SvgDocument {
   }
 
   /** Places an SVG at a Liquid Composer layout, prefixing its IDs with `prefix` so layers cannot collide. */
-  place(svg: ValidatedSvg, prefix: string, box: ImageBox) {
+  place(source: ValidatedSvg, prefix: string, box: ImageBox, vector?: VectorArtwork) {
+    const svg = vector?.svg ?? source;
     for (const [name, value] of svg.rootAttributes) {
       if (name.startsWith('xmlns:') && !this.namespaces.has(name)) {
         this.namespaces.set(name, value);
@@ -1265,8 +1272,9 @@ class SvgDocument {
       .join('');
 
     // Contain-fit into the 1024 canvas, then scale around the canvas center and offset, as Liquid Composer does.
-    const { width, height } = svg.naturalSize;
-    const fit = Math.min(CanvasSize / width, CanvasSize / height);
+    const { width, height } = source.naturalSize;
+    // The source frame determines scale. Extend its viewport equally around the same center.
+    const fit = Math.min(CanvasSize / width, CanvasSize / height) * (1 + 2 * (vector?.padding ?? 0));
     const fittedWidth = width * fit;
     const fittedHeight = height * fit;
     const { minX, minY } = svg.viewBox;
@@ -1358,9 +1366,15 @@ export function squircleVector(rotation: number, size: number, gradient?: Linear
 }
 
 /** Keep rotated vectors editable in formats whose placement fields only encode scale and translation. */
-export function rotatedVector(svg: ValidatedSvg, rotation: number, size: number, gradient?: LinearGradient) {
+export function rotatedVector(
+  svg: ValidatedSvg,
+  rotation: number,
+  size: number,
+  gradient?: LinearGradient,
+  vector?: VectorArtwork,
+) {
   const document = new SvgDocument();
-  const artwork = document.place(svg, 'art', { ...fullBleed, rotation });
+  const artwork = document.place(svg, 'art', { ...fullBleed, rotation }, vector);
   return document.serialize(renderFilled(artwork, gradient, 'art', document, fullBleed), size);
 }
 

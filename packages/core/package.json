@@ -31,8 +31,13 @@
     "build": "vp pack"
   },
   "dependencies": {
+    "@open-pencil/canvaskit": "0.18.0",
+    "@open-pencil/core": "0.18.0",
+    "@open-pencil/scene-graph": "0.18.0",
+    "@open-pencil/taffy": "0.18.0",
     "effect": "^4.2.1",
     "fflate": "^0.8.4",
+    "harfbuzzjs": "1.6.4",
     "sharp": "^0.35.6"
   }
 }

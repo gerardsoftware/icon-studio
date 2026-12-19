@@ -132,6 +132,21 @@ describe('downsamplePng', () => {
     expect(inset.cornerAlpha).toEqual([0, 0, 0, 0]);
   });
 
+  it('blends the inset shadow behind translucent artwork before packing the canvas', async () => {
+    const master = await sharp({ create: { width: 64, height: 64, channels: 4, background: '#ff000080' } })
+      .png()
+      .toBuffer();
+    const png = await Effect.runPromise(
+      downsamplePng(master, 64, { alpha: 'preserve', insetScale: 0.5, dropShadow: true }),
+    );
+    const rgba = await sharp(png).raw().toBuffer();
+    const center = (32 * 64 + 32) * 4;
+    // Black at 30% of the artwork's alpha adds coverage without contributing red.
+    expect([...rgba.subarray(center, center + 4)]).toEqual([222, 0, 0, 147]);
+    expect(await alphaAt(png, 32, 48)).toBeGreaterThan(0);
+    expect(await alphaAt(png, 0, 0)).toBe(0);
+  });
+
   it('center-crops oversized rasterized SVGs when scale exceeds 1', async () => {
     // At scale 1 a 50%-wide centered square spans [25%, 75%] (pixels 27..81 in a 108px canvas);
     // at scale 1.2 it expands symmetrically to [20%, 80%] (pixels 22..86), lighting up x=23 and x=84.

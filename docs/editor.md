@@ -106,9 +106,15 @@ Studio imports SVG shapes as editable layers. It groups multiple shapes in a fol
 
 For a shape that needs a gradient or clip path, Studio keeps that shape and its SVG definitions together. It keeps the full SVG as one image when splitting would change shared effects or exceed 64 layers.
 
+If an SVG fails to render, expand markers and patterns into paths, inline complex CSS rules, and bake transform origins into the transforms. For unsupported filters, export the affected layer as a transparent PNG.
+
 ### Selection and Position
 
 Drag from empty canvas space to select several layers. Shift-click artwork or layer names to add or remove individual layers.
+
+In the default design, double-click an unlocked path to edit its points. Drag an anchor to move it or drag a curve handle to change the bend. Press **Escape** to return to layer selection. Each completed drag is one undo step.
+
+Point editing is available for paths stored directly in the recipe that can be saved without changing their structure. Linked artwork and raster images still support layer transforms.
 
 | Task                | Control                                                                                              |
 | ------------------- | ---------------------------------------------------------------------------------------------------- |

@@ -2,6 +2,8 @@
 // it, and package every platform into a ZIP, in a window or a worker.
 
 export * from './errors.ts';
+export { configureSkia, loadSkia } from './renderer/skia.ts';
+export { canImportVector, prepareVector } from './renderer/open-pencil.ts';
 
 export {
   AllTargets,
@@ -113,14 +115,8 @@ export { decodePng, encodePng, inspectPng, readPngSize } from './packaging/png.t
 export type { DecodedPng, PngEncodeOptions, PngInspection } from './packaging/png.ts';
 export { createImageOps } from './image-engine.ts';
 export type { DownsampleOptions, ImageEngine, ImageOps, Rasterizer, SvgRasterOptions } from './image-engine.ts';
-export { createPixelImageEngine } from './packaging/pixel-engine.ts';
-export {
-  connectRasterizer,
-  createBrowserImageEngine,
-  createBrowserRasterizer,
-  serveRasterizer,
-} from './browser-rasterizer.ts';
-export type { MessagePortLike } from './browser-rasterizer.ts';
+export { applyCircleMaskInPlace, createPixelImageEngine } from './packaging/pixel-engine.ts';
+export { createBrowserImageEngine, createBrowserRasterizer } from './browser-rasterizer.ts';
 export type {
   AlphaPolicy,
   ArtifactFormat,
