@@ -129,6 +129,23 @@ it.each(['1in', '72pt', '6pc', '2.54cm', '25.4mm', '101.6Q', '9.6e1px'])(
   },
 );
 
+it('resolves importance per property before specificity, source order and inline styles', async () => {
+  const pixel = await render(`<style>
+    #first { fill: blue }
+    .mark { fill: green !important; fill-opacity: .25 }
+    .mark { fill: red !important; fill: blue }
+    #second { fill: blue !important }
+  </style>
+  <rect id="first" class="mark" width="10" height="20" style="fill: blue; fill-opacity: 1"/>
+  <rect id="second" class="mark" x="10" width="10" height="20" style="fill-opacity: 1"/>
+  <rect class="mark" x="20" width="10" height="20" style="fill: white ! IMPORTANT; fill: blue; fill-opacity: 1"/>
+  <rect class="mark" x="30" width="10" height="20" style="fill: blue"/>`);
+  expect(pixel(5)).toEqual([255, 0, 0, 255]);
+  expect(pixel(15)).toEqual([0, 0, 255, 255]);
+  expect(pixel(25)).toEqual([255, 255, 255, 255]);
+  expect(pixel(35)).toEqual([255, 0, 0, 64]);
+});
+
 it('applies dashed stylesheet strokes under transformed clip paths', async () => {
   const pixel = await render(`<style>.line { stroke: blue; stroke-width: 4; stroke-dasharray: 5 5 }</style>
     <clipPath id="crop" transform="translate(10 0)"><rect width="30" height="20"/></clipPath>
@@ -150,6 +167,46 @@ it.each([
   expect(pixel(6)).toEqual([255, 0, 0, 255]);
   expect(pixel(12)).toEqual(overlap);
   expect(pixel(18)).toEqual([0, 0, 255, 255]);
+});
+
+it('transfers alpha independently and keeps the original unpremultiplied color', async () => {
+  const pixel = await render(`<filter id="fx"><feComponentTransfer>
+    <feFuncA type="linear" slope=".5"/>
+    </feComponentTransfer></filter>
+    <g filter="url(#fx)">
+      <rect width="20" height="20" fill="red"/>
+      <rect x="20" width="20" height="20" fill="red" fill-opacity=".5"/>
+    </g>`);
+  expect(pixel(10)).toEqual([255, 0, 0, 128]);
+  expect(pixel(30)).toEqual([255, 0, 0, 64]);
+});
+
+it('applies table, discrete and gamma transfers per channel with the last function winning', async () => {
+  const pixel = await render(`<filter id="fx" color-interpolation-filters="sRGB">
+    <feComponentTransfer>
+      <feFuncR type="linear" slope="0"/>
+      <feFuncR type="table" tableValues="1 0.5 0"/>
+      <feFuncG type="discrete" tableValues="0, .25, 1"/>
+      <feFuncB type="gamma" amplitude=".5" exponent="2" offset=".1"/>
+      <feFuncA type="identity"/>
+    </feComponentTransfer></filter>
+    <g filter="url(#fx)"><rect width="20" height="20" fill="#408080"/>
+    <rect x="20" width="20" height="20" fill="white"/></g>`);
+  expect(pixel(10)).toEqual([191, 64, 58, 255]);
+  expect(pixel(30)).toEqual([0, 255, 153, 255]);
+});
+
+it('transfers named results in linear RGB by default and keeps empty tables unchanged', async () => {
+  const pixel = await render(`<filter id="fx">
+    <feOffset dx="4" result="shift"/><feFlood flood-color="green"/>
+    <feComponentTransfer in="shift" width="20">
+      <feFuncR type="linear" slope="0" intercept=".5"/>
+      <feFuncB type="table" tableValues=""/>
+    </feComponentTransfer></filter>
+    <rect width="40" height="20" fill="blue" filter="url(#fx)"/>`);
+  expect(pixel(2)[3]).toBe(0);
+  expect(pixel(10)).toEqual([188, 0, 255, 255]);
+  expect(pixel(25)[3]).toBe(0);
 });
 
 it('uses the filter origin when a flood specifies only width and height', async () => {

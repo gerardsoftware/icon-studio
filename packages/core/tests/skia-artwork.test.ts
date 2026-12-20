@@ -35,6 +35,15 @@ it('draws an offset viewBox with a transparent hole, a clip and straight gradien
   expect(pixel(pixels, 75, 40)[3]).toBe(128);
 });
 
+it('retains important inline declarations without a stylesheet', async () => {
+  const pixels = await rasterizeArtwork(
+    '<svg viewBox="0 0 10 10"><rect width="10" height="10" style="fill:red !important;fill:blue"/></svg>',
+    10,
+    10,
+  );
+  expect(pixel(pixels, 5, 5)).toEqual([255, 0, 0, 255]);
+});
+
 it('keeps physical lengths consistent when a stylesheet is added', async () => {
   for (const style of ['', '<style>rect { fill: red }</style>']) {
     const pixels = await rasterizeArtwork(

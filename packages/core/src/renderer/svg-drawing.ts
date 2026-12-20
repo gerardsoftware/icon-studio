@@ -20,24 +20,27 @@ export interface Box extends Size {
 }
 export type Keep = <T extends { delete(): void }>(object: T) => T;
 
-function declarations(css: string): Attributes {
-  const entries = css
-    .split(';')
-    .filter((pair) => pair.trim())
-    .map((pair): [string, string] => {
-      const colon = pair.indexOf(':');
-      if (colon < 0) {
-        throw new Error('Invalid SVG style declaration');
-      }
-      return [
-        pair.slice(0, colon).trim(),
-        pair
-          .slice(colon + 1)
-          .trim()
-          .replace(/\s*!important$/i, ''),
-      ];
-    });
-  return Object.fromEntries(entries);
+function declarations(css: string) {
+  const normal: Attributes = {};
+  const important: Attributes = {};
+  for (const pair of css.split(';')) {
+    if (!pair.trim()) {
+      continue;
+    }
+    const colon = pair.indexOf(':');
+    if (colon < 0) {
+      throw new Error('Invalid SVG style declaration');
+    }
+    const property = pair.slice(0, colon).trim();
+    const value = pair.slice(colon + 1).trim();
+    const priority = /\s*!\s*important$/i.exec(value);
+    if (priority) {
+      important[property] = value.slice(0, priority.index);
+    } else {
+      normal[property] = value;
+    }
+  }
+  return { normal, important };
 }
 
 function stylesheet(svg: string, elements: ReadonlyArray<XmlElement>) {
@@ -113,14 +116,20 @@ export function parseDrawing(svg: string) {
   const ids = new Map<string, Drawing>();
   for (const el of elements) {
     const attrs: Attributes = Object.fromEntries(el.attributes);
+    // Rules are ordered by specificity and source order within each priority.
+    const important: Attributes = {};
     for (const rule of rules) {
       if (rule.matches(el)) {
-        Object.assign(attrs, rule.attrs);
+        Object.assign(attrs, rule.attrs.normal);
+        Object.assign(important, rule.attrs.important);
       }
     }
     if (attrs.style) {
-      Object.assign(attrs, declarations(attrs.style));
+      const inline = declarations(attrs.style);
+      Object.assign(attrs, inline.normal);
+      Object.assign(important, inline.important);
     }
+    Object.assign(attrs, important);
     const parent = el.parent && nodes.get(el.parent);
     const node: Drawing = { name: svgLocalName(el), attrs, children: [], parent };
     parent?.children.push(node);

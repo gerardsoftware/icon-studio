@@ -309,6 +309,9 @@ export function canImportVector(svg: string) {
 function canImportElements(elements: ReadonlyArray<XmlElement>) {
   return elements.every((element) => {
     const isRoot = element.parent === undefined;
+    if (element.attributes.some(([name, value]) => name === 'style' && /!\s*important\b/i.test(value))) {
+      return false;
+    }
     if (!ExportableElements.has(element.name) || (element.name === 'svg' && !isRoot)) {
       return false;
     }
@@ -364,9 +367,7 @@ function readProperties(element: XmlElement): ReadonlyArray<readonly [string, st
     name === 'style'
       ? value.split(';').flatMap((declaration) => {
           const colon = declaration.indexOf(':');
-          return colon === -1
-            ? []
-            : [[declaration.slice(0, colon).trim(), declaration.slice(colon + 1).replace('!important', '')] as const];
+          return colon === -1 ? [] : [[declaration.slice(0, colon).trim(), declaration.slice(colon + 1)] as const];
         })
       : [[name, value] as const],
   );

@@ -1,6 +1,7 @@
 import type { Canvas, CanvasKit, ImageFilter, RuntimeEffect } from '@open-pencil/canvaskit';
 import { color, length, numbers } from './svg-drawing.ts';
 import type { Attributes, Box, Drawing, Keep, Size } from './svg-drawing.ts';
+import { componentTransfer } from './svg-transfer.ts';
 
 const Crop = `
   uniform shader image;
@@ -250,6 +251,8 @@ export function createFilter(
       }
       case 'feFlood':
         return keep(factory.MakeShader(keep(ck.Shader.MakeColor(flood(), ck.ColorSpace.SRGB))));
+      case 'feComponentTransfer':
+        return componentTransfer(ck, keep, source, children, usesLinearRGB(node));
       case 'feColorMatrix': {
         const values = colorMatrix(a.type, a.values);
         if (!values) {
