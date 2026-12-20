@@ -292,6 +292,30 @@ it('inherits shadow color from the filter definition even when the target has a 
 });
 
 it.each([
+  ['', '', 188],
+  ['color-interpolation-filters="sRGB"', '', 128],
+  ['color-interpolation-filters="sRGB"', 'color-interpolation-filters="linearRGB"', 188],
+] as const)('averages arithmetic inputs in the filter color space (%s %s)', async (filter, composite, expected) => {
+  const pixel = await render(`<filter id="fx" ${filter}>
+    <feFlood flood-color="blue" result="back"/>
+    <feComposite operator="arithmetic" in="SourceGraphic" in2="back" k2=".5" k3=".5" ${composite}/>
+    </filter><rect width="40" height="20" fill="red" filter="url(#fx)"/>`);
+  expect(pixel(20)).toEqual([expected, 0, expected, 255]);
+});
+
+it('keeps arithmetic inputs premultiplied in linear RGB and handles zero alpha', async () => {
+  const pixel = await render(`<filter id="fx">
+    <feFlood flood-color="blue" flood-opacity=".5" result="back"/>
+    <feComposite operator="arithmetic" in="SourceGraphic" in2="back" k2=".5" k3=".5"/>
+    </filter><g filter="url(#fx)">
+    <rect width="20" height="20" fill="red" fill-opacity=".5"/>
+    <rect x="20" width="20" height="20" fill="none"/>
+    </g>`);
+  expect(pixel(10)).toEqual([187, 0, 187, 128]);
+  expect(pixel(30)).toEqual([0, 0, 255, 64]);
+});
+
+it.each([
   ['', '', 167],
   ['color-interpolation-filters="sRGB"', '', 192],
   ['color-interpolation-filters="sRGB"', 'color-interpolation-filters="linearRGB"', 167],

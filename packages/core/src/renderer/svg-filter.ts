@@ -44,14 +44,23 @@ function primitiveRegion(a: Attributes, defaults: Box, size: Size, relative?: Bo
   };
 }
 
+// Arithmetic operates on premultiplied channels. Only the color-space
+// conversions use straight RGB, so alpha never passes through a gamma curve.
 const Arithmetic = `
   uniform shader first;
   uniform shader second;
   uniform float4 k;
+  uniform float linearRGB;
+  float4 workingColor(float4 c) {
+    if (linearRGB > 0 && c.a > 0) c.rgb = toLinearSrgb(saturate(c.rgb / c.a)) * c.a;
+    return c;
+  }
   half4 main(float2 p) {
-    half4 a = first.eval(p), b = second.eval(p);
-    half4 v = half4(clamp(k.x*a*b + k.y*a + k.z*b + k.w, 0.0, 1.0));
-    return half4(min(v.rgb, v.aaa), v.a);
+    float4 a = workingColor(first.eval(p)), b = workingColor(second.eval(p));
+    float4 v = saturate(k.x*a*b + k.y*a + k.z*b + k.w);
+    v.rgb = min(v.rgb, v.aaa);
+    if (linearRGB > 0 && v.a > 0) v.rgb = fromLinearSrgb(v.rgb / v.a) * v.a;
+    return half4(v);
   }`;
 
 export function svgBlendMode(ck: CanvasKit, blend = 'normal') {
@@ -295,7 +304,7 @@ export function createFilter(
           }
           const result = factory.MakeRuntimeShaderWithInputs(
             keep(effect),
-            [length(a.k1), length(a.k2), length(a.k3), length(a.k4)],
+            [length(a.k1), length(a.k2), length(a.k3), length(a.k4), Number(usesLinearRGB(node))],
             { first: source, second: background },
             0,
           );
