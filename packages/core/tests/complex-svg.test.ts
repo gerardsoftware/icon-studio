@@ -84,6 +84,35 @@ it('keeps embedded SVG references local and decodes PNGs without a browser', asy
   expect(pixel(30)).toEqual([255, 0, 0, 255]);
 });
 
+it('ignores editor subtrees before collecting styles, references and filter primitives', async () => {
+  const pixel = await render(`<g xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd">
+    <style>.mark { fill: red }</style>
+    <sodipodi:namedview pagecolor="#fff">
+      <style>.mark { fill: blue }</style>
+      <rect width="40" height="20"/>
+    </sodipodi:namedview>
+    <filter id="fx"><sodipodi:guide/><feOffset dx="5"/></filter>
+    <use href="#tile" filter="url(#fx)"/>
+    <defs><rect id="tile" class="mark" width="20" height="20"/></defs>
+    <metadata><style>.mark { fill: green }</style></metadata>
+  </g>`);
+  expect(pixel(2)[3]).toBe(0);
+  expect(pixel(10)).toEqual([255, 0, 0, 255]);
+  expect(pixel(30)[3]).toBe(0);
+});
+
+it('resolves the same prefix against the nearest namespace declaration', async () => {
+  const pixel = await render(`<g xmlns:art="urn:editor">
+    <art:rect width="40" height="20" fill="blue"/>
+    <g xmlns:art="http://www.w3.org/2000/svg">
+      <art:style>rect { fill: red }</art:style>
+      <art:rect width="20" height="20"/>
+    </g>
+  </g>`);
+  expect(pixel(10)).toEqual([255, 0, 0, 255]);
+  expect(pixel(30)[3]).toBe(0);
+});
+
 it('applies dashed stylesheet strokes under transformed clip paths', async () => {
   const pixel = await render(`<style>.line { stroke: blue; stroke-width: 4; stroke-dasharray: 5 5 }</style>
     <clipPath id="crop" transform="translate(10 0)"><rect width="30" height="20"/></clipPath>
@@ -120,6 +149,9 @@ it('merges named shadow filter inputs behind the source', async () => {
 });
 
 it.each([
+  ['<metadata><script>bad()</script></metadata>', /script/i],
+  ['<metadata><rect id="hidden" width="20" height="10"/></metadata><use href="#hidden"/>', /Unsupported SVG reference/],
+  ['<s:unknown xmlns:s="http://www.w3.org/2000/svg"/>', /Unsupported SVG element/],
   ['<use id="loop" href="#loop"/>', /Circular SVG/],
   ['<mask id="loop" mask="url(#loop)"/><rect width="10" height="10" mask="url(#loop)"/>', /Circular SVG/],
   ['<unknown/>', /Unsupported SVG element/],

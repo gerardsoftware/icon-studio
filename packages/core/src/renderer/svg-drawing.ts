@@ -1,6 +1,6 @@
 import type { CanvasKit, Path } from '@open-pencil/canvaskit';
 import { parseCSSColor } from '@open-pencil/scene-graph/css';
-import { readSvgElements } from '#recipe/svg';
+import { readDrawingElements, svgLocalName } from '#recipe/svg';
 import type { XmlElement } from '#recipe/svg';
 
 export type Attributes = Record<string, string | undefined>;
@@ -42,7 +42,7 @@ function declarations(css: string): Attributes {
 
 function stylesheet(svg: string, elements: ReadonlyArray<XmlElement>) {
   return elements
-    .filter((e) => e.name === 'style')
+    .filter((e) => svgLocalName(e) === 'style')
     .flatMap((e) => {
       const css =
         svg
@@ -77,7 +77,7 @@ function stylesheet(svg: string, elements: ReadonlyArray<XmlElement>) {
                   if (token.startsWith('.')) {
                     return el.attributes.some(([k, v]) => k === 'class' && v.split(/\s+/).includes(token.slice(1)));
                   }
-                  return token === '*' || token === el.name;
+                  return token === '*' || token === svgLocalName(el);
                 });
             });
             function matches(el: XmlElement) {
@@ -104,7 +104,7 @@ function stylesheet(svg: string, elements: ReadonlyArray<XmlElement>) {
 }
 
 export function parseDrawing(svg: string) {
-  const elements = readSvgElements(svg);
+  const elements = readDrawingElements(svg);
   if (typeof elements === 'string') {
     throw new Error(elements);
   }
@@ -122,7 +122,7 @@ export function parseDrawing(svg: string) {
       Object.assign(attrs, declarations(attrs.style));
     }
     const parent = el.parent && nodes.get(el.parent);
-    const node: Drawing = { name: el.name, attrs, children: [], parent };
+    const node: Drawing = { name: svgLocalName(el), attrs, children: [], parent };
     parent?.children.push(node);
     nodes.set(el, node);
     if (attrs.id) {

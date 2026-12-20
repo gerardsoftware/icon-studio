@@ -10,7 +10,6 @@ import { createFilter, svgBlendMode } from './svg-filter.ts';
 const Definitions = new Set([
   'title',
   'desc',
-  'metadata',
   'style',
   'defs',
   'clipPath',

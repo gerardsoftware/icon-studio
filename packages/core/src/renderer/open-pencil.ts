@@ -1,4 +1,4 @@
-import { readSvgElements, readSvgSize } from '#recipe/svg';
+import { readDrawingElements, readSvgSize } from '#recipe/svg';
 import type { XmlElement } from '#recipe/svg';
 
 /** Vector artwork ready to draw without clipping what it paints past its own edges. */
@@ -51,7 +51,7 @@ export function prepareVector(svg: string): Promise<PreparedVector> {
 async function expandVector(svg: string): Promise<PreparedVector> {
   const unchanged = { svg, padding: 0 };
   const natural = readSvgSize(svg);
-  const elements = readSvgElements(svg);
+  const elements = readDrawingElements(svg);
   if (natural.width <= 0 || natural.height <= 0 || typeof elements === 'string' || !canImportElements(elements)) {
     return unchanged;
   }
@@ -247,8 +247,6 @@ function keepFillRules(engine: Engine, graph: SceneGraph) {
 
 // ── Supported SVG features ──
 
-const SvgNamespace = 'http://www.w3.org/2000/svg';
-
 /** Elements OpenPencil imports and exports without changing how they draw. */
 const ExportableElements = new Set([
   'svg',
@@ -268,7 +266,6 @@ const ExportableElements = new Set([
   'use',
   'title',
   'desc',
-  'metadata',
 ]);
 
 /**
@@ -305,22 +302,12 @@ const ClippingOverflow = new Set(['hidden', 'clip', 'scroll', 'auto']);
  * dashes, custom miter limits, and an intentional root clip all keep the original.
  */
 export function canImportVector(svg: string) {
-  const elements = readSvgElements(svg);
+  const elements = readDrawingElements(svg);
   return typeof elements !== 'string' && canImportElements(elements);
 }
 
 function canImportElements(elements: ReadonlyArray<XmlElement>) {
-  const svgPrefixes = new Set(
-    elements.flatMap((element) =>
-      element.attributes.flatMap(([name, value]) =>
-        name.startsWith('xmlns:') && value === SvgNamespace ? [name.slice('xmlns:'.length)] : [],
-      ),
-    ),
-  );
   return elements.every((element) => {
-    if (isOutsideDrawing(element, svgPrefixes)) {
-      return true;
-    }
     const isRoot = element.parent === undefined;
     if (!ExportableElements.has(element.name) || (element.name === 'svg' && !isRoot)) {
       return false;
@@ -341,15 +328,6 @@ function canImportElements(elements: ReadonlyArray<XmlElement>) {
       return !value.includes('var(') && isSupportedProperty(name, value);
     });
   });
-}
-
-/** Metadata and elements in other namespaces, such as an editor's, draw nothing. */
-function isOutsideDrawing(element: XmlElement, svgPrefixes: ReadonlySet<string>): boolean {
-  if (element.parent?.name === 'metadata' || (element.parent && isOutsideDrawing(element.parent, svgPrefixes))) {
-    return true;
-  }
-  const prefix = element.name.includes(':') ? element.name.slice(0, element.name.indexOf(':')) : undefined;
-  return prefix !== undefined && !svgPrefixes.has(prefix);
 }
 
 function isSupportedProperty(name: string, value: string) {

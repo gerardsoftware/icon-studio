@@ -104,6 +104,48 @@ export function readSvgElements(content: string): ReadonlyArray<XmlElement> | st
   return result instanceof AssetError ? result.message : elements;
 }
 
+const SvgNamespace = 'http://www.w3.org/2000/svg';
+
+/** Keep validation on the full document, but exclude metadata from drawing and style lookup. */
+export function readDrawingElements(content: string) {
+  const elements = readSvgElements(content);
+  if (typeof elements === 'string') {
+    return elements;
+  }
+  let skipUntil = 0;
+  const drawing = elements.filter((element) => {
+    if (element.start < skipUntil) {
+      return false;
+    }
+    if (svgLocalName(element) === 'metadata' || !inSvgNamespace(element)) {
+      skipUntil = element.end;
+      return false;
+    }
+    return true;
+  });
+  return drawing.length ? drawing : 'Expected an SVG root in the SVG namespace';
+}
+
+export function svgLocalName(element: XmlElement) {
+  return element.name.slice(element.name.indexOf(':') + 1);
+}
+
+function inSvgNamespace(element: XmlElement) {
+  const colon = element.name.indexOf(':');
+  const declaration = colon < 0 ? 'xmlns' : 'xmlns:' + element.name.slice(0, colon);
+  for (let node: XmlElement | undefined = element; node; node = node.parent) {
+    const namespace = node.attributes.find(([key]) => key === declaration);
+    if (namespace) {
+      return namespace[1] === SvgNamespace;
+    }
+    // An unprefixed parent has already passed the default namespace check.
+    if (colon < 0 && !node.parent?.name.includes(':')) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function inspectSvg(content: string, assetPath: string, elements?: Array<XmlElement>): ValidatedSvg | AssetError {
   const fail = (issues: ReadonlyArray<ValidationIssue>) =>
     new AssetError({
