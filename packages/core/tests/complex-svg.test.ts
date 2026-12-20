@@ -113,6 +113,22 @@ it('resolves the same prefix against the nearest namespace declaration', async (
   expect(pixel(30)[3]).toBe(0);
 });
 
+it.each(['1in', '72pt', '6pc', '2.54cm', '25.4mm', '101.6Q', '9.6e1px'])(
+  'resolves %s as 96 user units before viewBox scaling',
+  async (width) => {
+    const { data } = await rasterizeComplexSvg(
+      `<svg viewBox="0 0 192 192">
+      <style>rect { fill: red }</style>
+      <rect x="12pt" width="${width}" height="72pt"/>
+    </svg>`,
+      48,
+      48,
+    );
+    const alpha = (x: number, y: number) => data[(48 * y + x) * 4 + 3];
+    expect([alpha(3, 0), alpha(4, 0), alpha(27, 23), alpha(28, 23), alpha(27, 24)]).toEqual([0, 255, 255, 0, 0]);
+  },
+);
+
 it('applies dashed stylesheet strokes under transformed clip paths', async () => {
   const pixel = await render(`<style>.line { stroke: blue; stroke-width: 4; stroke-dasharray: 5 5 }</style>
     <clipPath id="crop" transform="translate(10 0)"><rect width="30" height="20"/></clipPath>
@@ -134,6 +150,53 @@ it.each([
   expect(pixel(6)).toEqual([255, 0, 0, 255]);
   expect(pixel(12)).toEqual(overlap);
   expect(pixel(18)).toEqual([0, 0, 255, 255]);
+});
+
+it('uses the filter origin when a flood specifies only width and height', async () => {
+  const pixel = await render(`<filter id="fx" filterUnits="userSpaceOnUse" x="5" y="2" width="30" height="18">
+    <feFlood width="10" height="10" flood-color="blue"/>
+    </filter><rect width="40" height="20" filter="url(#fx)"/>`);
+  expect(pixel(5, 2)).toEqual([0, 0, 255, 255]);
+  expect(pixel(14, 11)).toEqual([0, 0, 255, 255]);
+  expect(pixel(15, 11)[3]).toBe(0);
+  expect(pixel(14, 12)[3]).toBe(0);
+});
+
+it('merges disjoint named regions and ignores zero-width results', async () => {
+  const pixel = await render(`<filter id="fx">
+    <feFlood x="0" width="10" flood-color="red" result="a"/>
+    <feFlood x="20" width="10" flood-color="blue" result="b"/>
+    <feFlood width="0" result="empty"/>
+    <feMerge><feMergeNode in="a"/><feMergeNode in="b"/><feMergeNode in="empty"/></feMerge>
+    </filter><rect width="40" height="20" filter="url(#fx)"/>`);
+  expect(pixel(5)).toEqual([255, 0, 0, 255]);
+  expect(pixel(15)[3]).toBe(0);
+  expect(pixel(25)).toEqual([0, 0, 255, 255]);
+  expect(pixel(35)[3]).toBe(0);
+});
+
+it('clips a flood to its own subregion before later filters sample it by name', async () => {
+  const pixel = await render(`<filter id="fx" filterUnits="userSpaceOnUse" x="0" y="0" width="40" height="20">
+    <feFlood x="10%" y="5" width="10" height="50%" flood-color="red" result="patch"/>
+    <feFlood flood-color="blue"/>
+    <feOffset in="patch" dx="8" x="0" y="0" width="40" height="20"/>
+    </filter><rect width="40" height="20" filter="url(#fx)"/>`);
+  expect(pixel(11)[3]).toBe(0);
+  expect(pixel(12, 5)).toEqual([255, 0, 0, 255]);
+  expect(pixel(21, 14)).toEqual([255, 0, 0, 255]);
+  expect(pixel(22)[3]).toBe(0);
+  expect(pixel(16, 15)[3]).toBe(0);
+});
+
+it('clips object-relative primitives to a translated group and inherits the input subregion', async () => {
+  const pixel = await render(`<filter id="fx" primitiveUnits="objectBoundingBox">
+    <feFlood x=".25" y="0" width="50%" height="1" flood-color="red"/>
+    <feOffset dx=".25"/>
+    </filter><g filter="url(#fx)"><rect x="10" y="5" width="20" height="10"/></g>`);
+  expect(pixel(19)[3]).toBe(0);
+  expect(pixel(20)).toEqual([255, 0, 0, 255]);
+  expect(pixel(24)).toEqual([255, 0, 0, 255]);
+  expect(pixel(25)[3]).toBe(0);
 });
 
 it('merges named shadow filter inputs behind the source', async () => {

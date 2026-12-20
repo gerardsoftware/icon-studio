@@ -1,6 +1,46 @@
-import type { Canvas, CanvasKit, ImageFilter } from '@open-pencil/canvaskit';
+import type { Canvas, CanvasKit, ImageFilter, RuntimeEffect } from '@open-pencil/canvaskit';
 import { color, length, numbers } from './svg-drawing.ts';
-import type { Drawing, Keep, Size } from './svg-drawing.ts';
+import type { Attributes, Box, Drawing, Keep, Size } from './svg-drawing.ts';
+
+const Crop = `
+  uniform shader image;
+  uniform float4 bounds;
+  half4 main(float2 p) {
+    if (any(lessThan(p, bounds.xy)) || any(greaterThanEqual(p, bounds.zw))) return half4(0);
+    return image.eval(p);
+  }`;
+
+interface FilterResult {
+  image: ImageFilter | null;
+  region: Box;
+}
+
+function union(a: Box, b: Box): Box {
+  const x = Math.min(a.x, b.x);
+  const y = Math.min(a.y, b.y);
+  return {
+    x,
+    y,
+    width: Math.max(a.x + a.width, b.x + b.width) - x,
+    height: Math.max(a.y + a.height, b.y + b.height) - y,
+  };
+}
+
+function primitiveRegion(a: Attributes, defaults: Box, size: Size, relative?: Box): Box {
+  if (a.x === undefined && a.y === undefined && a.width === undefined && a.height === undefined) {
+    return defaults;
+  }
+  const sx = relative?.width ?? 1;
+  const sy = relative?.height ?? 1;
+  const w = relative ? 1 : size.width;
+  const h = relative ? 1 : size.height;
+  return {
+    x: a.x === undefined ? defaults.x : (relative?.x ?? 0) + length(a.x, w) * sx,
+    y: a.y === undefined ? defaults.y : (relative?.y ?? 0) + length(a.y, h) * sy,
+    width: a.width === undefined ? defaults.width : length(a.width, w) * sx,
+    height: a.height === undefined ? defaults.height : length(a.height, h) * sy,
+  };
+}
 
 const Arithmetic = `
   uniform shader first;
@@ -86,30 +126,60 @@ export function createFilter(
   keep: Keep,
   viewport: Size,
   size: Size,
+  region: Box,
+  bounds: Box,
   drawReference: (canvas: Canvas, href: string) => void,
 ) {
-  const results = new Map<string, ImageFilter | null>([['SourceGraphic', null]]);
+  const relative = filter.attrs.primitiveUnits === 'objectBoundingBox' ? bounds : undefined;
+  let previous: FilterResult = { image: null, region };
+  const results = new Map<string, FilterResult>([['SourceGraphic', previous]]);
   const factory = ck.ImageFilter;
-  let previous: ImageFilter | null = null;
+  let referenced: Box | undefined;
   function input(name?: string): ImageFilter | null {
-    if (!name) {
-      return previous;
-    }
-    const known = results.get(name);
-    if (known !== undefined) {
-      return known;
-    }
-    if (name === 'SourceAlpha') {
+    let result = name ? results.get(name) : previous;
+    if (!result && name === 'SourceAlpha') {
       const alpha = keep(factory.MakeColorFilter(keep(ck.ColorFilter.MakeBlend(ck.BLACK, ck.BlendMode.SrcIn)), null));
-      results.set(name, alpha);
-      return alpha;
+      result = { image: alpha, region };
+      results.set(name, result);
     }
-    throw new Error(`Unsupported SVG filter input: ${name}`);
+    if (!result) {
+      throw new Error(`Unsupported SVG filter input: ${name}`);
+    }
+    // Omitted subregion attributes inherit the union of the referenced inputs.
+    if (referenced !== result.region) {
+      referenced = referenced ? union(referenced, result.region) : result.region;
+    }
+    return result.image;
+  }
+
+  let cropEffect: RuntimeEffect | undefined;
+  function crop(image: ImageFilter | null, box: Box) {
+    if (!cropEffect) {
+      const effect = ck.RuntimeEffect.Make(Crop);
+      if (!effect) {
+        throw new Error('Cannot compile SVG filter crop');
+      }
+      cropEffect = keep(effect);
+    }
+    // saveLayer already scales the filter's coordinates for objectBoundingBox.
+    const sx = relative?.width ?? 1;
+    const sy = relative?.height ?? 1;
+    const rect = [
+      Math.max(region.x, box.x) / sx,
+      Math.max(region.y, box.y) / sy,
+      Math.min(region.x + region.width, box.x + box.width) / sx,
+      Math.min(region.y + region.height, box.y + box.height) / sy,
+    ];
+    const cropped = factory.MakeRuntimeShaderWithInputs(cropEffect, rect, { image }, 0);
+    if (!cropped) {
+      throw new Error('Cannot clip SVG filter result');
+    }
+    return keep(cropped);
   }
 
   function primitive(node: Drawing): ImageFilter | null {
     const { name, attrs: a, children } = node;
-    const source = input(a.in);
+    const source = name === 'feImage' || name === 'feFlood' || name === 'feMerge' ? null : input(a.in);
     switch (name) {
       case 'feImage': {
         // The favicon lens samples a local group in the filter's coordinate system.
@@ -244,10 +314,15 @@ export function createFilter(
     }
   }
   for (const child of filter.children) {
-    previous = primitive(child);
+    referenced = undefined;
+    const image = primitive(child);
+    const box = primitiveRegion(child.attrs, referenced ?? region, size, relative);
+    // The canvas already clips the final result to the outer filter region.
+    const outerClip = box === region && child === filter.children.at(-1);
+    previous = { image: outerClip ? image : crop(image, box), region: box };
     if (child.attrs.result) {
       results.set(child.attrs.result, previous);
     }
   }
-  return previous;
+  return previous.image;
 }

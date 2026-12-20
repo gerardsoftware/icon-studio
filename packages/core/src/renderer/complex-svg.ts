@@ -196,13 +196,14 @@ function drawDocument(ck: CanvasKit, target: Canvas, svg: string, viewport: Size
       const beforeFilter = canvas.getSaveCount();
       function beginFilter(definition: Drawing) {
         const paint = keep(new ck.Paint());
+        const region = effectRegion(definition, size, bounds);
         paint.setImageFilter(
-          createFilter(ck, definition, keep, walk.output, size, (backdrop, href) => {
+          createFilter(ck, definition, keep, walk.output, size, region, bounds, (backdrop, href) => {
             draw(backdrop, resolve(href), size, {});
           }),
         );
         canvas.save();
-        clipRegion(ck, canvas, definition, size, bounds);
+        clipRegion(ck, canvas, region);
         // Skia interprets distances in the matrix active at saveLayer. Keep the
         // source geometry in user space and scale only the filter primitives.
         if (relative) {
@@ -299,7 +300,7 @@ function drawDocument(ck: CanvasKit, target: Canvas, svg: string, viewport: Size
         }
         canvas.saveLayer(paint);
         if (stencil === mask) {
-          clipRegion(ck, canvas, stencil, size, bounds);
+          clipRegion(ck, canvas, effectRegion(stencil, size, bounds));
         }
         const normalized =
           (stencil === clip ? stencil.attrs.clipPathUnits : stencil.attrs.maskContentUnits) === 'objectBoundingBox';
@@ -325,22 +326,22 @@ function pathBox(path: Path) {
   return { x, y, width: right - x, height: bottom - y };
 }
 
-function clipRegion(ck: CanvasKit, canvas: Canvas, node: Drawing, size: Size, bounds: Box) {
+function effectRegion(node: Drawing, size: Size, bounds: Box): Box {
   const a = node.attrs;
   const user = (node.name === 'mask' ? a.maskUnits : a.filterUnits) === 'userSpaceOnUse';
   const { x, y, width, height } = user ? { x: 0, y: 0, ...size } : bounds;
   const unitX = user ? 1 : width,
     unitY = user ? 1 : height;
-  canvas.clipRect(
-    ck.XYWHRect(
-      x + length(a.x ?? '-10%', user ? width : 1) * unitX,
-      y + length(a.y ?? '-10%', user ? height : 1) * unitY,
-      length(a.width ?? '120%', user ? width : 1) * unitX,
-      length(a.height ?? '120%', user ? height : 1) * unitY,
-    ),
-    ck.ClipOp.Intersect,
-    true,
-  );
+  return {
+    x: x + length(a.x ?? '-10%', user ? width : 1) * unitX,
+    y: y + length(a.y ?? '-10%', user ? height : 1) * unitY,
+    width: length(a.width ?? '120%', user ? width : 1) * unitX,
+    height: length(a.height ?? '120%', user ? height : 1) * unitY,
+  };
+}
+
+function clipRegion(ck: CanvasKit, canvas: Canvas, { x, y, width, height }: Box) {
+  canvas.clipRect(ck.XYWHRect(x, y, width, height), ck.ClipOp.Intersect, true);
 }
 
 function fit(canvas: Canvas, viewport: Size, box: Box, aspect = 'xMidYMid meet') {

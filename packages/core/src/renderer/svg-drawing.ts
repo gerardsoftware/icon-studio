@@ -145,15 +145,30 @@ export function parseDrawing(svg: string) {
 }
 export type Resolve = ReturnType<typeof parseDrawing>['resolve'];
 
+// Inside the SVG viewport, CSS absolute lengths use 96 user units per inch.
+const UnitsInPixels = new Map([
+  ['', 1],
+  ['px', 1],
+  ['in', 96],
+  ['pt', 96 / 72],
+  ['pc', 16],
+  ['cm', 96 / 2.54],
+  ['mm', 96 / 25.4],
+  ['q', 96 / 101.6],
+]);
+
 export function length(value: string | undefined, base = 1, fallback = 0) {
   if (value === undefined) {
     return fallback;
   }
-  const n = Number.parseFloat(value);
-  if (!Number.isFinite(n) || !/^[-+\d.eE]+(?:px|%)?$/.test(value.trim())) {
+  const match = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)([a-z]*|%)$/i.exec(value.trim());
+  const unit = match?.[2]?.toLowerCase() ?? '';
+  const factor = unit === '%' ? base / 100 : UnitsInPixels.get(unit);
+  const n = Number(match?.[1]);
+  if (!Number.isFinite(n) || factor === undefined) {
     throw new Error(`Unsupported SVG length: ${value}`);
   }
-  return value.trim().endsWith('%') ? (n * base) / 100 : n;
+  return n * factor;
 }
 
 export function numbers(value = '') {

@@ -316,8 +316,14 @@ function canImportElements(elements: ReadonlyArray<XmlElement>) {
     if (isRoot && !isExportableRoot(properties)) {
       return false;
     }
-    // OpenPencil treats viewport-relative shape coordinates as absolute user units.
+    // OpenPencil treats percentage geometry and physical lengths as bare user units.
     return properties.every(([name, value]) => {
+      if (
+        /^(?:x|y|width|height|cx|cy|r|rx|ry|fx|fy|fr|[xy][12]|stroke-width)$/.test(name) &&
+        /(?:in|pt|pc|cm|mm|q)\s*$/i.test(value)
+      ) {
+        return false;
+      }
       if (
         value.includes('%') &&
         (/^(?:x|y|width|height|cx|cy|r|rx|ry|stroke-width)$/.test(name) ||

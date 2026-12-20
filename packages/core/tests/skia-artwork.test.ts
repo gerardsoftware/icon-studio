@@ -35,6 +35,18 @@ it('draws an offset viewBox with a transparent hole, a clip and straight gradien
   expect(pixel(pixels, 75, 40)[3]).toBe(128);
 });
 
+it('keeps physical lengths consistent when a stylesheet is added', async () => {
+  for (const style of ['', '<style>rect { fill: red }</style>']) {
+    const pixels = await rasterizeArtwork(
+      `<svg viewBox="0 0 192 192">${style}<rect width="1in" height="72pt" fill="red"/></svg>`,
+      48,
+      48,
+    );
+    expect(pixel(pixels, 23, 23)).toEqual([255, 0, 0, 255]);
+    expect(pixel(pixels, 24, 23)[3]).toBe(0);
+  }
+});
+
 it('preserves both halves of a padded edge stroke after placement and rotation', async () => {
   const { svg, padding } = await prepareVector(`<svg viewBox="0 0 24 24">
     <path d="M0 0H24V24H0Z M8 8H16V16H8Z" fill="none" stroke="#000" stroke-width="1"/>
