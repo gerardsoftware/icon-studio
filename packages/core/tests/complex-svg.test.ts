@@ -35,6 +35,40 @@ it('colors a monochrome export through a white alpha silhouette and an object bo
   expect(pixel(28)[2]).toBeGreaterThan(220);
 });
 
+it.each([
+  ['type="saturate" values="0"', [127, 127, 127, 255]],
+  ['type="saturate" values="0" color-interpolation-filters="sRGB"', [54, 54, 54, 255]],
+  ['type="hueRotate" values="90" color-interpolation-filters="sRGB"', [0, 91, 0, 255]],
+  ['type="luminanceToAlpha"', [0, 0, 0, 54]],
+] as const)('applies SVG color matrix %s', async (attrs, expected) => {
+  const pixel = await render(`<filter id="fx"><feColorMatrix ${attrs}/></filter>
+    <rect width="40" height="20" fill="red" filter="url(#fx)"/>`);
+  expect(pixel(10)).toEqual(expected);
+});
+
+it('inherits the filter color space and honors a primitive override', async () => {
+  const pixel = await render(`<defs color-interpolation-filters="sRGB">
+    <filter id="inherited"><feColorMatrix type="saturate" values="0"/></filter>
+    <filter id="override"><feColorMatrix type="saturate" values="0" color-interpolation-filters="linearRGB"/></filter>
+    </defs>
+    <rect width="20" height="20" fill="red" filter="url(#inherited)"/>
+    <rect x="20" width="20" height="20" fill="red" filter="url(#override)"/>`);
+  expect(pixel(10)).toEqual([54, 54, 54, 255]);
+  expect(pixel(30)).toEqual([127, 127, 127, 255]);
+});
+
+it.each(['', 'type="matrix"', 'type="saturate"', 'type="hueRotate"', 'values="1 2"'])(
+  'keeps the selected input for identity color filters (%s)',
+  async (attrs) => {
+    const pixel = await render(`<filter id="fx">
+      <feOffset dx="6" result="shift"/><feFlood flood-color="blue"/>
+      <feColorMatrix in="shift" ${attrs}/></filter>
+      <rect width="20" height="20" fill="red" filter="url(#fx)"/>`);
+    expect(pixel(2)[3]).toBe(0);
+    expect(pixel(10)).toEqual([255, 0, 0, 255]);
+  },
+);
+
 it('keeps embedded SVG references local and decodes PNGs without a browser', async () => {
   const svg = encodeBase64(
     new TextEncoder().encode(

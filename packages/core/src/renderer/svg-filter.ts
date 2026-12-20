@@ -38,6 +38,47 @@ export function svgBlendMode(ck: CanvasKit, blend = 'normal') {
   return mode;
 }
 
+// Filter Effects §9.6. Saturation and hue rotation share the same luminance
+// and diagonal terms. Only hue rotation adds the sine terms.
+function colorMatrix(type = 'matrix', values?: string) {
+  if (type === 'luminanceToAlpha') {
+    return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.2126, 0.7152, 0.0722, 0, 0];
+  }
+  const entries = numbers(values);
+  if (type === 'matrix') {
+    return entries.length === 20 ? entries : undefined;
+  }
+  if (type !== 'saturate' && type !== 'hueRotate') {
+    throw new Error(`Unsupported SVG color matrix type: ${type}`);
+  }
+  const [value] = entries;
+  // Missing values default to identity. Wrong arity also passes the input through.
+  if (entries.length !== 1 || value === undefined) {
+    return undefined;
+  }
+  const angle = ((value % 360) * Math.PI) / 180;
+  const c = type === 'saturate' ? value : Math.cos(angle);
+  const s = type === 'saturate' ? 0 : Math.sin(angle);
+  const r = 0.213 * (1 - c);
+  const g = 0.715 * (1 - c);
+  const b = 0.072 * (1 - c);
+  // prettier-ignore
+  return [
+    r + c - 0.213 * s, g - 0.715 * s,      b + 0.928 * s,     0, 0,
+    r + 0.143 * s,     g + c + 0.14 * s,   b - 0.283 * s,     0, 0,
+    r - 0.787 * s,     g + 0.715 * s,      b + c + 0.072 * s, 0, 0,
+    0,                 0,                  0,                 1, 0,
+  ];
+}
+
+function usesLinearRGB(node: Drawing): boolean {
+  const space = node.attrs['color-interpolation-filters'];
+  if (space === 'sRGB' || space === 'linearRGB') {
+    return space === 'linearRGB';
+  }
+  return node.parent ? usesLinearRGB(node.parent) : true;
+}
+
 /** SVG's omitted input is the previous result. Skia uses null for the original layer. */
 export function createFilter(
   ck: CanvasKit,
@@ -66,7 +107,8 @@ export function createFilter(
     throw new Error(`Unsupported SVG filter input: ${name}`);
   }
 
-  function primitive({ name, attrs: a, children }: Drawing): ImageFilter | null {
+  function primitive(node: Drawing): ImageFilter | null {
+    const { name, attrs: a, children } = node;
     const source = input(a.in);
     switch (name) {
       case 'feImage': {
@@ -139,11 +181,17 @@ export function createFilter(
       case 'feFlood':
         return keep(factory.MakeShader(keep(ck.Shader.MakeColor(flood(), ck.ColorSpace.SRGB))));
       case 'feColorMatrix': {
-        const values = numbers(a.values);
-        if ((a.type && a.type !== 'matrix') || values.length !== 20) {
-          throw new Error('Unsupported SVG color matrix');
+        const values = colorMatrix(a.type, a.values);
+        if (!values) {
+          return source;
         }
-        return keep(factory.MakeColorFilter(keep(ck.ColorFilter.MakeMatrix(values)), source));
+        const cf = ck.ColorFilter;
+        let matrix = keep(cf.MakeMatrix(values));
+        if (usesLinearRGB(node)) {
+          matrix = keep(cf.MakeCompose(matrix, keep(cf.MakeSRGBToLinearGamma())));
+          matrix = keep(cf.MakeCompose(keep(cf.MakeLinearToSRGBGamma()), matrix));
+        }
+        return keep(factory.MakeColorFilter(matrix, source));
       }
       case 'feBlend':
         return keep(factory.MakeBlend(svgBlendMode(ck, a.mode), input(a.in2), source));
