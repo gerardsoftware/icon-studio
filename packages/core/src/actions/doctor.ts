@@ -32,7 +32,7 @@ const SelfCheckRecipe = {
   layers: [
     {
       name: 'Disc',
-      src: '<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512"><circle cx="256" cy="256" r="256" fill="#fff"/></svg>',
+      src: '<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><circle cx="256" cy="256" r="256" fill="#fff"/></svg>',
       liquidGlass: { refraction: { enabled: true }, blur: { enabled: true, value: 50 } },
     },
   ],
@@ -100,7 +100,7 @@ const checkRenderer = Effect.fnUntraced(function* (renderer: IconRenderer) {
       id,
       label,
       status: 'pass',
-      detail: `${builtIn ? `Pure TypeScript, Liquid Composer ${LiquidGlassSpecVersion} contract` : renderer.info.mode}. Self-check rendered in ${Math.round(elapsed)} ms`,
+      detail: `${builtIn ? `OpenPencil and Skia, Liquid Composer ${LiquidGlassSpecVersion} contract` : renderer.info.mode}. Self-check rendered in ${Math.round(elapsed)} ms`,
     })),
     Effect.catch((error) =>
       Effect.succeed<DoctorCheck>({

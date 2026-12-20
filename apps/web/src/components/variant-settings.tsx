@@ -1,4 +1,9 @@
-import { getAndroidMonochrome, encodeBase64, ensureSvgDimensions } from '@icon-studio/core/browser';
+import {
+  getAndroidMonochrome,
+  getContainedSvgSize,
+  encodeBase64,
+  ensureSvgDimensions,
+} from '@icon-studio/core/browser';
 import { Menu, MenuContent, MenuItem, MenuTrigger } from '@ui-sdk/react/menu';
 import {
   ArrowDownIcon,
@@ -17,6 +22,10 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Dispatch } from 'react';
 
 import { Section } from '#components/controls';
+import { MaxArtworkSize } from '#engine/protocol';
+import { PencilCanvas } from '#components/pencil-canvas';
+import { getPreviewSize } from '#studio/hooks';
+import type { PreviewResult } from '#engine/protocol';
 import { IconThumbnail } from '#components/icon-thumbnail';
 import { layerMenuItem, menuSurface, ActionSeparator } from '#components/layer-menu';
 import { Button } from '#components/ui/button';
@@ -24,7 +33,13 @@ import { Input } from '#components/ui/input';
 import type { StudioEngine } from '#engine/studio-engine';
 import { cn } from '#lib/utils';
 import { getVariantConfig } from '#studio/state';
-import { getAndroidPreviewLayerSize, ThemedBackground, ThemedForeground } from '#engine/android-preview';
+import {
+  composeAndroidViewport,
+  maskLauncherPreview,
+  getAndroidPreviewLayerSize,
+  ThemedBackground,
+  ThemedForeground,
+} from '#engine/android-preview';
 import { hasMonoSource } from '#studio/mono';
 import { hasMono } from '#studio/state';
 import type { StudioAction, StudioState } from '#studio/state';
@@ -259,7 +274,7 @@ export function useMonoMask(check: RecipeCheck | null, config?: StudioState['con
     const previewConfig = hasMono(config)
       ? config
       : { ...config, androidThemed: 'logo' as const, monoLayers: config.monoLayers ?? [] };
-    const { svg, scale } = getAndroidMonochrome({
+    const { svg, scale, source } = getAndroidMonochrome({
       ...check.resolved,
       variants: undefined,
       config: { ...previewConfig, variants: undefined },
@@ -269,13 +284,14 @@ export function useMonoMask(check: RecipeCheck | null, config?: StudioState['con
     }
     const encoded = encodeBase64(new TextEncoder().encode(ensureSvgDimensions(svg)));
     return {
-      maskImage: `url(data:image/svg+xml;base64,${encoded})`,
-      maskSize: `${getAndroidPreviewLayerSize(100) * scale}%`,
+      url: `data:image/svg+xml;base64,${encoded}`,
+      ...(source === 'asset' ? getContainedSvgSize(svg, scale) : { width: scale, height: scale }),
     };
   }, [check, config]);
 }
 
 export function MonoIcon({ preview }: { preview: NonNullable<ReturnType<typeof useMonoMask>> }) {
+  const span = getAndroidPreviewLayerSize(100);
   return (
     <div
       role="img"
@@ -285,9 +301,72 @@ export function MonoIcon({ preview }: { preview: NonNullable<ReturnType<typeof u
     >
       <div
         className="size-full rounded-[inherit] mask-center mask-no-repeat"
-        style={{ ...preview, backgroundColor: `rgb(${ThemedForeground.join(' ')})` }}
+        style={{
+          maskImage: `url(${preview.url})`,
+          maskSize: `${span * preview.width}% ${span * preview.height}%`,
+          backgroundColor: `rgb(${ThemedForeground.join(' ')})`,
+        }}
       />
     </div>
+  );
+}
+
+/** Use the same launcher palette and crop as Build. Thumbnails keep the lightweight CSS mask. */
+function MonoSurface({
+  preview,
+  size,
+  engine,
+}: {
+  engine: StudioEngine;
+  preview: NonNullable<ReturnType<typeof useMonoMask>>;
+  size: number;
+}) {
+  const [result, setResult] = useState<PreviewResult | null>();
+  // A slow paint can span several pointer moves. Only submit the latest one next.
+  const latest = useRef<(() => Promise<void>) | null>(null);
+  const painting = useRef(false);
+  useEffect(() => {
+    latest.current = async () => {
+      const span = getAndroidPreviewLayerSize(size);
+      const width = span * preview.width;
+      const height = span * preview.height;
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}"><image x="${(size - width) / 2}" y="${(size - height) / 2}" width="${width}" height="${height}" preserveAspectRatio="none" href="${preview.url}"/></svg>`;
+      const { rgba: data } = await engine.paintArtwork(svg, size);
+      if (latest.current) {
+        const rgba = composeAndroidViewport(data, size, size);
+        maskLauncherPreview(rgba, size);
+        setResult({ rgba, size, durationMs: 0, cached: false, warnings: [] });
+      }
+    };
+    async function drain() {
+      if (painting.current) {
+        return;
+      }
+      painting.current = true;
+      while (latest.current) {
+        const paint = latest.current;
+        try {
+          await paint();
+        } catch {
+          if (latest.current === paint) {
+            setResult(null);
+          }
+        }
+        if (latest.current === paint) {
+          latest.current = null;
+        }
+      }
+      painting.current = false;
+    }
+    void drain();
+    return () => {
+      latest.current = null;
+    };
+  }, [preview, engine, size]);
+  return result ? (
+    <PencilCanvas result={result} className="absolute inset-0 size-full" label="Mono Preview" />
+  ) : (
+    <span role="status">{result === null ? 'Unable to render monochrome artwork' : 'Rendering…'}</span>
   );
 }
 
@@ -295,7 +374,11 @@ export function MonoPreview({
   check,
   config,
   compact,
+  backingSize,
+  engine,
 }: {
+  readonly engine?: StudioEngine;
+  readonly backingSize?: number;
   readonly compact?: boolean;
   readonly check: RecipeCheck | null;
   readonly config: StudioState['config'];
@@ -305,7 +388,15 @@ export function MonoPreview({
     <div className="pointer-events-none absolute inset-0 grid place-items-center text-center text-xs text-muted-foreground">
       {preview ? (
         <>
-          <MonoIcon preview={preview} />
+          {backingSize && engine ? (
+            <MonoSurface
+              engine={engine}
+              preview={preview}
+              size={Math.min(MaxArtworkSize, getPreviewSize(backingSize))}
+            />
+          ) : (
+            <MonoIcon preview={preview} />
+          )}
           {!compact && (
             <span className="absolute top-full mt-2 whitespace-nowrap">
               {hasMono(config) ? 'Sample Launcher Colors' : 'Export via Build → Android'}

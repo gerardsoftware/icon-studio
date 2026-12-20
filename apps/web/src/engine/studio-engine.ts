@@ -1,25 +1,37 @@
-// The studio's handle on the render worker. The worker renders; this thread serves it a canvas rasterizer and
-// coalesces previews. Let the current frame finish and keep only the newest edit waiting for the worker.
+// The studio's handle on the render worker. The worker renders directly with Skia; this thread coalesces live
+// previews and keeps synced file/recipe tables in lockstep so edits avoid repeated full transfers.
 
-import { createBrowserRasterizer, serveRasterizer } from '@icon-studio/core/browser';
 import type { IconConfigV1, TargetName } from '@icon-studio/core/browser';
 
 import { previewSettingsKey } from '#engine/assignments';
-import { isEngineResponse } from '#engine/protocol';
+import { DiscardDraft, isEngineResponse, MaxArtworkSize } from '#engine/protocol';
 import type {
+  ArtworkRequest,
   EngineRequest,
   EngineResponse,
   ExportResult,
   PlatformGridResult,
-  PreviewTarget,
   PreviewRequest,
   PreviewResult,
+  PreviewTarget,
   RecipeInput,
+  SyncedFiles,
+  SyncedRecipe,
 } from '#engine/protocol';
 import { renderConfigText } from '#studio/state';
 import type { FileContent } from '#studio/state';
 
+const MaxSyncedFileSets = 16;
+const MaxSyncedFileBytes = 32 * 1024 * 1024;
+const MaxSyncedRecipes = 32;
+const MaxSyncedRecipeBytes = 4 * 1024 * 1024;
+const RemovedKeyOverheadBytes = 32;
+
+const ConfigTextCache = new WeakMap<IconConfigV1, string>();
+
 export interface StudioEngine {
+  readonly discardDraft: () => void;
+  readonly paintArtwork: (svg: string, size: number) => Promise<PreviewResult>;
   /** Renders the live preview. Rejects with `SupersededError` when a newer preview replaces it. */
   readonly renderPreview: (
     config: IconConfigV1,
@@ -77,6 +89,11 @@ interface PendingRequest {
   readonly reject: (error: Error) => void;
 }
 
+type RequestBody =
+  | { readonly kind: 'preview'; readonly request: PreviewRequest }
+  | { readonly kind: 'platforms'; readonly target: PreviewTarget }
+  | { readonly kind: 'export'; readonly targets: ReadonlyArray<TargetName> };
+
 type StudioWorker = Pick<Worker, 'terminate' | 'postMessage' | 'addEventListener' | 'removeEventListener'>;
 
 export function createStudioEngine(
@@ -85,14 +102,15 @@ export function createStudioEngine(
     type: 'module',
     name: 'icon-render',
   }),
-): StudioEngine {
-  const stopRasterizer = serveRasterizer(worker, createBrowserRasterizer());
+): StudioEngine & { readonly idle: boolean } {
+  const sync = createWorkerSync();
   const pending = new Map<number, PendingRequest>();
   let nextId = 1;
-  let gridFiles: RecipeInput['files'] | undefined;
+  let gridFiles: ReadonlyMap<string, FileContent> | undefined;
+  let gridConfig: IconConfigV1 | undefined;
   let gridRecipe: string | undefined;
   const grid = new Map<PreviewTarget, { key: string; result: Promise<PlatformGridResult> }>();
-  let inflightPreview: number | null = null;
+  let isPreviewInflight = false;
   let queuedPreview: QueuedPreview | null = null;
   let closedError: Error | null = null;
 
@@ -101,9 +119,8 @@ export function createStudioEngine(
       return;
     }
     closedError = error;
-    stopRasterizer();
     worker.terminate();
-    inflightPreview = null;
+    isPreviewInflight = false;
     queuedPreview?.reject(error);
     queuedPreview = null;
     for (const entry of pending.values()) {
@@ -133,35 +150,36 @@ export function createStudioEngine(
     failAll(new Error('Render worker returned an unreadable message'), true);
   });
 
-  const send = (request: EngineRequest) =>
+  const post = (request: EngineRequest | ArtworkRequest, commit?: () => void) =>
     new Promise<EngineResponse>((resolve, reject) => {
       if (closedError !== null) {
         reject(closedError);
         return;
       }
-      pending.set(request.id, { resolve, reject });
+      const { id } = request;
+      pending.set(id, { resolve, reject });
       try {
         worker.postMessage(request);
+        commit?.();
       } catch (error: unknown) {
-        pending.delete(request.id);
+        pending.delete(id);
         reject(error instanceof Error ? error : new Error(String(error)));
       }
     });
 
+  const send = (body: RequestBody, config: IconConfigV1, files: ReadonlyMap<string, FileContent>) => {
+    const { input, commit } = sync.prepare(config, files);
+    return post({ ...body, id: nextId++, input }, commit);
+  };
+
   const startPreview = async (preview: QueuedPreview) => {
-    const id = nextId++;
-    inflightPreview = id;
+    isPreviewInflight = true;
     try {
-      const response = await send({
-        kind: 'preview',
-        id,
-        input: toInput(preview.config, preview.files),
-        request: preview.request,
-      });
-      inflightPreview = null;
+      const response = await send({ kind: 'preview', request: preview.request }, preview.config, preview.files);
+      isPreviewInflight = false;
       settlePreview(preview, response);
     } catch (error: unknown) {
-      inflightPreview = null;
+      isPreviewInflight = false;
       preview.reject(error instanceof Error ? error : new Error(String(error)));
     }
     if (closedError !== null) {
@@ -175,6 +193,28 @@ export function createStudioEngine(
   };
 
   return {
+    get idle() {
+      return !closedError && !pending.size && !isPreviewInflight && !queuedPreview;
+    },
+    discardDraft() {
+      if (queuedPreview?.request.draft) {
+        queuedPreview.reject(new SupersededError());
+        queuedPreview = null;
+      }
+      if (!closedError) {
+        worker.postMessage(DiscardDraft);
+      }
+    },
+    paintArtwork: async (svg, size) => {
+      if (!Number.isInteger(size) || size < 1 || size > MaxArtworkSize) {
+        throw new RangeError(`Artwork size must be an integer from 1 to ${MaxArtworkSize}.`);
+      }
+      const response = await post({ kind: 'artwork', id: nextId++, svg, size });
+      if (response.kind !== 'preview') {
+        throw toError(response);
+      }
+      return response.value;
+    },
     renderPreview: (config, files, request) =>
       new Promise<PreviewResult>((resolve, reject) => {
         if (closedError !== null) {
@@ -182,7 +222,7 @@ export function createStudioEngine(
           return;
         }
         const preview = { config, files, request, resolve, reject };
-        if (inflightPreview === null) {
+        if (!isPreviewInflight) {
           void startPreview(preview);
           return;
         }
@@ -191,12 +231,11 @@ export function createStudioEngine(
       }),
 
     renderThumbnail: async (config, files, size) => {
-      const response = await send({
-        kind: 'preview',
-        id: nextId++,
-        input: toInput(config, files),
-        request: { size, enclosure: 'squircle', circleMask: false },
-      });
+      const response = await send(
+        { kind: 'preview', request: { size, enclosure: 'squircle', circleMask: false } },
+        config,
+        files,
+      );
       if (response.kind !== 'preview') {
         throw toError(response);
       }
@@ -205,19 +244,18 @@ export function createStudioEngine(
 
     renderPlatformGrid: (config, files, target) => {
       // A switch or slider in one platform panel leaves other platforms' packaged files unchanged.
-      const shared = renderConfigText({
-        ...config,
-        targets: undefined,
-        output: undefined,
-        variants: undefined,
-        dark: undefined,
-        monoLayers: undefined,
-        androidThemed: undefined,
-      });
-      if (gridRecipe !== shared || gridFiles !== files) {
+      if (gridFiles !== files) {
         grid.clear();
-        gridRecipe = shared;
         gridFiles = files;
+        gridConfig = config;
+        gridRecipe = sharedConfigText(config);
+      } else if (gridConfig !== config) {
+        gridConfig = config;
+        const shared = sharedConfigText(config);
+        if (gridRecipe !== shared) {
+          grid.clear();
+          gridRecipe = shared;
+        }
       }
       const key = previewSettingsKey(config, target);
       const cached = grid.get(target);
@@ -232,7 +270,7 @@ export function createStudioEngine(
             throw new SupersededError();
           }
         }
-        const response = await send({ kind: 'platforms', id: nextId++, input: toInput(config, files), target });
+        const response = await send({ kind: 'platforms', target }, config, files);
         if (response.kind === 'platforms') {
           return response.value;
         }
@@ -249,7 +287,7 @@ export function createStudioEngine(
     },
 
     buildExportZip: async (config, files, targets) => {
-      const response = await send({ kind: 'export', id: nextId++, input: toInput(config, files), targets });
+      const response = await send({ kind: 'export', targets }, config, files);
       if (response.kind === 'export') {
         return response.value;
       }
@@ -260,6 +298,258 @@ export function createStudioEngine(
       failAll(new SupersededError(), false);
     },
   };
+}
+
+interface SyncPlan<T> {
+  readonly update: T;
+  readonly drop: ReadonlyArray<number>;
+  readonly commit: () => void;
+}
+
+interface Evictions<K> {
+  readonly keys: ReadonlyArray<K>;
+  readonly bytes: number;
+}
+
+/**
+ * Tracks file sets and serialized recipes already stored in one worker so steady-state edits reuse synced IDs
+ * instead of cloning full files or recipes across `postMessage`. Mutations stage into `commit` and only apply
+ * after `postMessage` succeeds, keeping both sides in strict lockstep.
+ */
+function createWorkerSync() {
+  let nextFilesId = 1;
+  let nextRecipeId = 1;
+  const syncedFiles = new Map<number, { readonly files: ReadonlyMap<string, FileContent>; readonly bytes: number }>();
+  const fileIds = new WeakMap<ReadonlyMap<string, FileContent>, number>();
+  let syncedFileBytes = 0;
+
+  const syncedRecipes = new Map<string, { readonly id: number; readonly bytes: number }>();
+  let syncedRecipeBytes = 0;
+
+  function planFiles(files: ReadonlyMap<string, FileContent>): SyncPlan<SyncedFiles> {
+    const knownId = fileIds.get(files);
+    if (knownId !== undefined) {
+      const entry = syncedFiles.get(knownId);
+      if (entry) {
+        return {
+          update: { mode: 'reuse', id: knownId },
+          drop: [],
+          commit: () => {
+            syncedFiles.delete(knownId);
+            syncedFiles.set(knownId, entry);
+          },
+        };
+      }
+    }
+
+    let bestBase:
+      | {
+          readonly id: number;
+          readonly set: ReadonlyArray<readonly [string, FileContent]>;
+          readonly remove: ReadonlyArray<string>;
+          readonly netSaved: number;
+        }
+      | undefined;
+
+    for (const [id, entry] of syncedFiles) {
+      const base = entry.files;
+      if (base.size === files.size && hasIdenticalEntries(base, files)) {
+        return {
+          update: { mode: 'reuse', id },
+          drop: [],
+          commit: () => {
+            fileIds.set(files, id);
+            syncedFiles.delete(id);
+            syncedFiles.set(id, entry);
+          },
+        };
+      }
+      const delta = diffFiles(base, files);
+      if (delta && (!bestBase || delta.netSaved > bestBase.netSaved)) {
+        bestBase = { id, ...delta };
+      }
+    }
+
+    const id = nextFilesId;
+    const bytes = estimateFilesBytes(files);
+    const evictions = collectEvictions(syncedFiles, bytes, syncedFileBytes, MaxSyncedFileSets, MaxSyncedFileBytes);
+    const update: SyncedFiles = bestBase
+      ? { mode: 'patch', id, baseId: bestBase.id, set: bestBase.set, remove: bestBase.remove }
+      : { mode: 'replace', id, files };
+
+    return {
+      update,
+      drop: evictions.keys,
+      commit: () => {
+        nextFilesId = id + 1;
+        for (const evictedId of evictions.keys) {
+          syncedFiles.delete(evictedId);
+        }
+        syncedFileBytes = syncedFileBytes - evictions.bytes + bytes;
+        syncedFiles.set(id, { files, bytes });
+        fileIds.set(files, id);
+      },
+    };
+  }
+
+  function planRecipe(text: string): SyncPlan<SyncedRecipe> {
+    const existing = syncedRecipes.get(text);
+    if (existing) {
+      return {
+        update: { mode: 'reuse', id: existing.id },
+        drop: [],
+        commit: () => {
+          syncedRecipes.delete(text);
+          syncedRecipes.set(text, existing);
+        },
+      };
+    }
+
+    const id = nextRecipeId;
+    const bytes = text.length * 2;
+    const evictions = collectEvictions(syncedRecipes, bytes, syncedRecipeBytes, MaxSyncedRecipes, MaxSyncedRecipeBytes);
+    const dropIds = evictions.keys.flatMap((evictedText) => {
+      const entry = syncedRecipes.get(evictedText);
+      return entry ? [entry.id] : [];
+    });
+
+    return {
+      update: { mode: 'set', id, text },
+      drop: dropIds,
+      commit: () => {
+        nextRecipeId = id + 1;
+        for (const evictedText of evictions.keys) {
+          syncedRecipes.delete(evictedText);
+        }
+        syncedRecipeBytes = syncedRecipeBytes - evictions.bytes + bytes;
+        syncedRecipes.set(text, { id, bytes });
+      },
+    };
+  }
+
+  return {
+    prepare(config: IconConfigV1, files: ReadonlyMap<string, FileContent>) {
+      const text = getConfigText(config);
+      const filePlan = planFiles(files);
+      const recipePlan = planRecipe(text);
+      const input: RecipeInput = {
+        recipe: recipePlan.update,
+        files: filePlan.update,
+        ...(filePlan.drop.length > 0 && { dropFiles: filePlan.drop }),
+        ...(recipePlan.drop.length > 0 && { dropRecipes: recipePlan.drop }),
+      };
+      return {
+        input,
+        commit: () => {
+          filePlan.commit();
+          recipePlan.commit();
+        },
+      };
+    },
+  };
+}
+
+function collectEvictions<K>(
+  entries: ReadonlyMap<K, { readonly bytes: number }>,
+  incomingBytes: number,
+  currentBytes: number,
+  maxCount: number,
+  maxBytes: number,
+): Evictions<K> {
+  const keys: Array<K> = [];
+  let droppedBytes = 0;
+  let remainingCount = entries.size + 1;
+  let remainingBytes = currentBytes + incomingBytes;
+  for (const [key, entry] of entries) {
+    if (remainingCount <= maxCount && remainingBytes <= maxBytes) {
+      break;
+    }
+    keys.push(key);
+    droppedBytes += entry.bytes;
+    remainingCount -= 1;
+    remainingBytes -= entry.bytes;
+  }
+  return { keys, bytes: droppedBytes };
+}
+
+function hasIdenticalEntries(a: ReadonlyMap<string, FileContent>, b: ReadonlyMap<string, FileContent>): boolean {
+  for (const [key, value] of b) {
+    if (!a.has(key) || a.get(key) !== value) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function diffFiles(
+  base: ReadonlyMap<string, FileContent>,
+  next: ReadonlyMap<string, FileContent>,
+):
+  | {
+      readonly set: ReadonlyArray<readonly [string, FileContent]>;
+      readonly remove: ReadonlyArray<string>;
+      readonly netSaved: number;
+    }
+  | undefined {
+  const set: Array<readonly [string, FileContent]> = [];
+  let reusedBytes = 0;
+  let reusedCount = 0;
+  for (const [key, value] of next) {
+    if (base.has(key) && base.get(key) === value) {
+      reusedBytes += estimateContentBytes(value);
+      reusedCount += 1;
+    } else {
+      set.push([key, value]);
+    }
+  }
+  if (reusedCount === 0) {
+    return undefined;
+  }
+  const remove: Array<string> = [];
+  for (const key of base.keys()) {
+    if (!next.has(key)) {
+      remove.push(key);
+    }
+  }
+  const netSaved = reusedBytes - remove.length * RemovedKeyOverheadBytes;
+  if (netSaved <= 0) {
+    return undefined;
+  }
+  return { set, remove, netSaved };
+}
+
+function estimateFilesBytes(files: ReadonlyMap<string, FileContent>): number {
+  let total = 0;
+  for (const [key, value] of files) {
+    total += key.length * 2 + estimateContentBytes(value);
+  }
+  return total;
+}
+
+function estimateContentBytes(content: FileContent): number {
+  return typeof content === 'string' ? content.length * 2 : content.byteLength;
+}
+
+function getConfigText(config: IconConfigV1): string {
+  const cached = ConfigTextCache.get(config);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const text = renderConfigText(config);
+  ConfigTextCache.set(config, text);
+  return text;
+}
+
+function sharedConfigText(config: IconConfigV1): string {
+  return renderConfigText({
+    ...config,
+    targets: undefined,
+    output: undefined,
+    variants: undefined,
+    dark: undefined,
+    monoLayers: undefined,
+    androidThemed: undefined,
+  });
 }
 
 function settlePreview(preview: QueuedPreview, response: EngineResponse) {
@@ -283,31 +573,63 @@ function toError(response: EngineResponse): Error {
   }
 }
 
-function toInput(config: IconConfigV1, files: ReadonlyMap<string, FileContent>): RecipeInput {
-  return { recipe: renderConfigText(config), files };
-}
-
 /**
  * An engine that spawns its worker on first use, and again after `dispose`. A component can then hold one from
  * its first render: the prerendered shell never touches `Worker`, and Strict Mode's remount gets a fresh worker.
  */
 export function createLazyStudioEngine(): StudioEngine {
   // Packaging at full resolution can take seconds. Keep live edits responsive when leaving the Build tab during packaging.
-  const workers = new Map<'studio' | 'packaging', StudioEngine>();
+  const workers = new Map<'studio' | 'packaging', ReturnType<typeof createStudioEngine>>();
+  // A ZIP can leave a full-resolution WASM heap behind. Retire that worker
+  // after all overlapping grid requests and exports have drained.
+  const batches = new WeakMap<StudioEngine, { pending: number; retire: boolean }>();
+  async function packageJob<T>(run: (engine: StudioEngine) => Promise<T>, retire = false) {
+    // Hand off a warm, idle runtime exclusively to the ZIP. Any edit during
+    // packaging gets a new worker without waiting for the build.
+    const studio = workers.get('studio');
+    if (retire && studio?.idle && !workers.has('packaging')) {
+      workers.delete('studio');
+      workers.set('packaging', studio);
+    }
+    const engine = get('packaging');
+    const batch = batches.get(engine) ?? { pending: 0, retire: false };
+    batches.set(engine, batch);
+    batch.pending++;
+    batch.retire ||= retire;
+    try {
+      return await run(engine);
+    } finally {
+      batch.pending--;
+      if (!batch.pending && batch.retire && workers.get('packaging') === engine) {
+        workers.delete('packaging');
+        engine.dispose();
+      }
+    }
+  }
   function get(kind: 'studio' | 'packaging') {
     const current = workers.get(kind);
     if (current) {
       return current;
     }
-    const engine = createStudioEngine(() => workers.delete(kind));
+    const engine = createStudioEngine(() => {
+      for (const [role, currentEngine] of workers) {
+        if (currentEngine === engine) {
+          workers.delete(role);
+        }
+      }
+    });
     workers.set(kind, engine);
     return engine;
   }
   return {
+    discardDraft: () => workers.get('studio')?.discardDraft(),
+    paintArtwork: (svg, size) => get('studio').paintArtwork(svg, size),
     renderPreview: (config, files, request) => get('studio').renderPreview(config, files, request),
     renderThumbnail: (config, files, size) => get('studio').renderThumbnail(config, files, size),
-    renderPlatformGrid: (config, files, target) => get('packaging').renderPlatformGrid(config, files, target),
-    buildExportZip: (config, files, targets) => get('packaging').buildExportZip(config, files, targets),
+    renderPlatformGrid: (config, files, target) =>
+      packageJob((engine) => engine.renderPlatformGrid(config, files, target)),
+    buildExportZip: (config, files, targets) =>
+      packageJob((engine) => engine.buildExportZip(config, files, targets), true),
     dispose: () => {
       for (const engine of workers.values()) {
         engine.dispose();

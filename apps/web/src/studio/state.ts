@@ -1,4 +1,4 @@
-// The studio document: a wrapped recipe plus the files it references, changed only through `studioReducer`.
+// Recipe projections and edit policy shared by the live OpenPencil document and offline recipe tools.
 // Optional recipe keys that an edit removes are set to `undefined`; every boundary (engine, export, display)
 // goes through JSON text, which drops them.
 
@@ -49,6 +49,11 @@ import type { VariantAction } from '#studio/variants';
 import { editColors, forkBackgroundBindings, trackBindings } from '#studio/colors';
 import type { ColorAction } from '#studio/colors';
 import type { SnapGuide } from '#studio/canvas-geometry';
+import { emptyHistory, recordHistory, redoHistory, undoHistory } from '#studio/history';
+import { editPathLayer } from '#studio/pencil-points';
+import type { EditPathAction } from '#studio/pencil-points';
+import type { History } from '#studio/history';
+import type { PencilScene } from '#studio/pencil-scene';
 import type { Preset } from '#presets/presets';
 
 export type FileContent = string | Uint8Array;
@@ -75,14 +80,15 @@ export interface StudioSnapshot {
   readonly variantId?: string;
 }
 
-export interface StudioState extends StudioSnapshot {
+/**
+ * The document plus its undo history: `past` holds at most `MaxHistory` undo steps, oldest first; `future` holds redo
+ * steps, the next one first; `lastEdit` is the merge key of the last recorded edit, so a repeat of it, such as a
+ * slider drag, joins the same undo step. OpenPencil's `UndoManager` runs every change to them (see `#studio/history`).
+ */
+export interface StudioState extends StudioSnapshot, History<StudioSnapshot> {
+  /** Live workspace only. Snapshots and exported documents never include the graph. */
+  readonly scene?: PencilScene;
   readonly hoveredRange?: LayerRange;
-  /** Undo steps, oldest first, at most `MaxHistory`. */
-  readonly past: ReadonlyArray<StudioSnapshot>;
-  /** Redo steps, the next one first. */
-  readonly future: ReadonlyArray<StudioSnapshot>;
-  /** The merge key of the last recorded edit: a repeat of it, such as a slider drag, joins the same undo step. */
-  readonly lastEdit: string | null;
 }
 
 export interface ImportedFile {
@@ -158,6 +164,7 @@ type EditorAction =
     };
 
 export type StudioAction =
+  | EditPathAction
   | EditorAction
   | StyleEdit
   | RangeStyle
@@ -222,7 +229,12 @@ const ImageExtensions = new Set(['svg', 'png', 'jpg', 'jpeg']);
 export const MaxHistory = 50;
 
 export function createStudioState(preset: Preset): StudioState {
-  return { ...createSnapshot(preset), past: [], future: [], lastEdit: null };
+  return { ...createSnapshot(preset), ...emptyHistory<StudioSnapshot>() };
+}
+
+/** Starts a new document boundary: the document stays, and undo can no longer reach past it. */
+export function clearHistory(state: StudioState): StudioState {
+  return { ...state, ...emptyHistory<StudioSnapshot>() };
 }
 
 /**
@@ -230,6 +242,22 @@ export function createStudioState(preset: Preset): StudioState {
  * one's merge key (the same slider or text field) joins its step, so a drag undoes in one go.
  */
 export function studioReducer(state: StudioState, action: StudioAction): StudioState {
+  return transactStudio(state, action, (next) => next);
+}
+
+type Plan = StudioState | { readonly document: StudioState; readonly mergeKey: string | null };
+
+/** Resolve locks, bindings and variant inheritance first. History records only what the graph accepted. */
+export function transactStudio(state: StudioState, action: StudioAction, commit: (next: StudioState) => StudioState) {
+  const plan = planEdit(state, action);
+  if (!('document' in plan)) {
+    return plan === state ? state : commit(plan);
+  }
+  const next = commit(plan.document);
+  return { ...next, ...recordHistory(state, getSnapshot(state), getSnapshot(next), plan.mergeKey, MaxHistory) };
+}
+
+function planEdit(state: StudioState, action: StudioAction): Plan {
   switch (action.type) {
     case 'select-variant':
       return editVariants(state, action);
@@ -312,24 +340,15 @@ export function studioReducer(state: StudioState, action: StudioAction): StudioS
     case 'optimize': {
       return state === action.plan.before ? recordChange(state, { ...state, ...action.plan.changes }, null) : state;
     }
-    case 'undo': {
-      const previous = state.past.at(-1);
-      if (!previous) {
-        return state;
-      }
-      return {
-        ...previous,
-        past: state.past.slice(0, -1),
-        future: [getSnapshot(state), ...state.future],
-        lastEdit: null,
-      };
-    }
+    case 'undo':
     case 'redo': {
-      const [next, ...future] = state.future;
-      if (!next) {
+      const replay = action.type === 'undo' ? undoHistory : redoHistory;
+      const result = replay(state, getSnapshot(state), MaxHistory);
+      if (!result) {
         return state;
       }
-      return { ...next, past: [...state.past, getSnapshot(state)].slice(-MaxHistory), future, lastEdit: null };
+      const { document, ...history } = result;
+      return { ...document, ...history };
     }
     case 'select-layer': {
       return state.selected === action.index && !state.range
@@ -454,7 +473,7 @@ export function isLocked(state: StudioState, index: number) {
 function recordRange(
   state: StudioState,
   action: Exclude<GroupAction, { type: 'select-range' | 'toggle-lock' | 'hover-layer' }>,
-): StudioState {
+): Plan {
   if (
     action.type === 'edit-range' &&
     action.command !== 'visibility' &&
@@ -465,10 +484,7 @@ function recordRange(
   if (action.type === 'transform-range' && [...action.layouts.keys()].some((i) => isLocked(state, i))) {
     return state;
   }
-  const next = editRange(state, action, applyTrackedEdit);
-  return next === state
-    ? state
-    : { ...next, past: [...state.past, getSnapshot(state)].slice(-MaxHistory), future: [], lastEdit: null };
+  return withHistory(state, editRange(state, action, applyTrackedEdit), null);
 }
 
 function applyTrackedEdit(previous: StudioState, action: EditAction): StudioState {
@@ -524,7 +540,7 @@ function retarget(edit: StyleEdit, { layer, field, svg }: StyleTarget): StyleEdi
 }
 
 /** A group gesture is one undo step, including every color link and design override it changes. */
-function recordStyle(state: StudioState, { targets, edit }: RangeStyle): StudioState {
+function recordStyle(state: StudioState, { targets, edit }: RangeStyle): Plan {
   const range = state.range;
   if (
     !range ||
@@ -551,7 +567,7 @@ function recordStyle(state: StudioState, { targets, edit }: RangeStyle): StudioS
   return recordChange(state, next, key && 'group:' + key);
 }
 
-function recordEdit(state: StudioState, action: EditAction): StudioState {
+function recordEdit(state: StudioState, action: EditAction): Plan {
   if (
     action.type !== 'update-variable' &&
     action.type !== 'delete-variable' &&
@@ -572,7 +588,7 @@ function recordEdit(state: StudioState, action: EditAction): StudioState {
   return recordChange(state, applyTrackedEdit(state, action), getMergeKey(action));
 }
 
-function recordChange(state: StudioState, next: StudioState, mergeKey: string | null): StudioState {
+function recordChange(state: StudioState, next: StudioState, mergeKey: string | null): Plan {
   if (next === state) {
     return state;
   }
@@ -585,13 +601,15 @@ function recordChange(state: StudioState, next: StudioState, mergeKey: string | 
   ) {
     next = { ...next, config: rememberAssets(next.config) };
   }
-  const isMerge = mergeKey !== null && mergeKey === state.lastEdit && state.past.length > 0;
-  return {
-    ...next,
-    past: isMerge ? state.past : [...state.past, getSnapshot(state)].slice(-MaxHistory),
-    future: [],
-    lastEdit: mergeKey,
-  };
+  return withHistory(state, next, mergeKey);
+}
+
+/** Records `next` as one undo step after `state`, or joins the open step when `mergeKey` repeats its key. */
+function withHistory(state: StudioState, next: StudioState, mergeKey: string | null): Plan {
+  if (next === state) {
+    return state;
+  }
+  return { document: next, mergeKey };
 }
 
 export function canUndo(state: StudioState): boolean {
@@ -739,6 +757,14 @@ function applyEdit(state: StudioState, action: EditAction): StudioState {
         layer.name,
         name,
       );
+    }
+    case 'edit-path': {
+      const layer = getLayers(state)[action.index];
+      if (state.design !== 'default' || !layer || layer.type === 'group') {
+        return state;
+      }
+      const edited = editPathLayer(layer, action.d, state.files);
+      return edited && edited.src !== layer.src ? updateImageLayer(state, action.index, () => edited) : state;
     }
     case 'update-layer': {
       return renameReferences(

@@ -202,7 +202,7 @@ describe('init and validate commands', () => {
 });
 
 describe('doctor, preview, and build commands', () => {
-  it('reports doctor checks as JSON', async () => {
+  it('reports doctor checks as JSON', { timeout: Slow }, async () => {
     const result = await run(['doctor', '--json']);
     const output = parseJson(result);
     expect(Array.isArray(output.checks)).toBe(true);

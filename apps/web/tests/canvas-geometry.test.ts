@@ -53,6 +53,24 @@ describe('getLayerBox', () => {
     expect(box.width).toBeCloseTo(0.25);
     expect(box.height).toBeCloseTo(0.25);
   });
+
+  it('turns the frame about its center and boxes the turned ink', () => {
+    const wide = getLayerBox({ x: 0, y: 0, scale: 100, rotation: 90 }, { width: 200, height: 100 });
+    expect(wide.width).toBeCloseTo(0.5);
+    expect(wide.height).toBeCloseTo(1);
+    expect(wide.centerX).toBeCloseTo(0.5);
+    expect(wide.centerY).toBeCloseTo(0.5);
+
+    const corner = { left: 0.5, top: 0, width: 0.5, height: 0.5 };
+    const quarter = getLayerBox({ x: 0, y: 0, scale: 100, rotation: 90 }, null, corner);
+    expect(quarter.left).toBeCloseTo(0.5);
+    expect(quarter.top).toBeCloseTo(0.5);
+    expect(quarter.width).toBeCloseTo(0.5);
+
+    const diamond = getLayerBox({ x: 0, y: 0, scale: 50, rotation: 45 }, null);
+    expect(diamond.width).toBeCloseTo(Math.SQRT1_2);
+    expect(diamond.centerX).toBeCloseTo(0.5);
+  });
 });
 
 describe('getNaturalScale', () => {

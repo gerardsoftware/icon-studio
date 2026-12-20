@@ -174,7 +174,7 @@ async function verifyArtifacts(outDir: string, manifest: BuildManifest) {
 async function verifyFullBuild(outDir: string, manifest: BuildManifest) {
   expect(manifest.targets).toEqual(['web', 'pwa', 'android', 'ios', 'windows', 'macos']);
   expect(manifest.recipePath).toBe('../icon.json');
-  expect(manifest.renderer.renderer).toBe('icon-studio-ts');
+  expect(manifest.renderer.renderer).toBe('open-pencil-skia');
   expect(manifest.appleIconCompatibility?.xcode).toMatch(/^xcode-2[67]\+$/);
   expect(manifest.integration.join('\n')).toMatch(/AppIcon\.appiconset/);
   // Distinct renders only: the export and identical variants are shared across targets.

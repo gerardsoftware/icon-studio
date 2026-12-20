@@ -1,11 +1,11 @@
-// Renders a native recipe on the CPU. Ported from Liquid Composer 2.1.0 (`src/engine/IconRenderer.ts` and the
+// Renders a native recipe with OpenPencil and Skia. Ported from Liquid Composer 2.1.0 (`src/engine/IconRenderer.ts` and the
 // layer defaults of `src/agent/api.ts` and `src/store/iconStore.ts`), MIT License, Copyright (c) 2026 Eddu
-// (see THIRD_PARTY_NOTICES.md). A `Rasterizer` draws images and shapes; every other step runs in TS, so the
-// renderer runs unchanged in Node, browsers and workers.
+// (see THIRD_PARTY_NOTICES.md). The same material passes run in Node, browsers and workers.
 
+import { shadowRing } from './filter-kernels.ts';
 import type { ImageEngine, Rasterizer } from '#image-engine';
 import { decodeDataUrl, encodeBase64 } from '#recipe/encoding';
-
+import { prepareVector } from '#renderer/open-pencil';
 import type { AppearanceMode, BlendMode, FillSpec, LayerSpec, NativeRecipe } from '#recipe/schema';
 import { ensureSvgDimensions, getBackgroundGradient, getSquirclePath } from '#recipe/svg';
 import {
@@ -23,16 +23,15 @@ import {
 import type { GlassState, ChicletHighlight, DarklightPlacement, LiquidGlassParams, Vcm } from './glass-contract.ts';
 import { verticalGradient } from './gradient.ts';
 import type { LinearGradient } from './gradient.ts';
-import { renderLiquidGlassWithBounds } from './liquid-glass.ts';
+import { loadSkia, getSkia } from './skia.ts';
+import { composite, fillLinearGradient, fillSolid } from './skia-composite.ts';
+import { releaseLayerField, renderLiquidGlassWithBounds } from './liquid-glass.ts';
 import {
   blurPlanes,
   buildSignedDistances,
   clamp01,
   cloneSurface,
-  composite,
   createSurface,
-  fillSolid,
-  fillLinearGradient,
   findSurfaceInk,
   getHslLightness,
   getLuma,
@@ -43,19 +42,16 @@ import {
   surfaceFromPixels,
   surfaceToPixels,
 } from './pixel-buffer.ts';
-import type { PixelRect, Placement, Surface } from './pixel-buffer.ts';
+import type { PixelBuffer, PixelRect, Placement, Surface } from './pixel-buffer.ts';
 import type { IconRenderer, IconRenderOptions } from './renderer.ts';
 
 /** Liquid Composer release whose material and recipe contract this renderer implements. */
 export const LiquidGlassSpecVersion = '2.1.0';
 
 export const LiquidGlassRenderer: IconRenderer = {
-  info: { renderer: 'icon-studio-ts', liquidGlassSpec: LiquidGlassSpecVersion, mode: 'cpu' },
+  info: { renderer: 'open-pencil-skia', liquidGlassSpec: LiquidGlassSpecVersion, mode: 'cpu' },
   renderPng: renderIconPng,
-  createPreview: (engine) => {
-    const render = createIconPreviewRenderer(engine);
-    return async (recipe, options) => surfaceToStraightRgba((await render(recipe, options)).data);
-  },
+  createPreview: (engine) => createPreviewSession(engine, (surface) => surfaceToStraightRgba(surface.data), true),
 };
 
 /** Icons render at least this large and are then downscaled, so small sizes keep the full-size detail. */
@@ -87,11 +83,13 @@ const SrgbLinearLimit = 3.1308e-3;
 
 interface LoadedImage {
   readonly kind: 'svg' | 'raster';
-  /** A base64 data URL of the image. */
+  /** A base64 data URL of the image to draw: for SVG, the prepared vector with its overflow padding. */
   readonly href: string;
-  /** Natural size in CSS pixels, or 0 when unknown. */
+  /** Natural size of the original artwork in CSS pixels, or 0 when unknown. Layout fits this size. */
   readonly width: number;
   readonly height: number;
+  /** Space `href` adds on each edge for overflowing paint, as a fraction of the natural width and height. */
+  readonly padding: number;
 }
 
 interface ImageLayer {
@@ -180,19 +178,44 @@ function getNaturalScale(image: LoadedImage | undefined, fallback: number) {
 
 const DataUrlMimeType = /^data:([^;,]+)/;
 
-/** Reads a layer `src`: inline SVG markup or a data URL, as the resolver writes them. */
+/**
+ * Reads a layer `src`: inline SVG markup or a data URL, as the resolver writes them. SVG layers are measured as
+ * authored and drawn from their prepared vector, which keeps paint that overflows the viewport.
+ */
 async function loadImage(src: string, rasterizer: Rasterizer): Promise<LoadedImage> {
   const isDataUrl = src.startsWith('data:');
   const mimeType = isDataUrl ? (DataUrlMimeType.exec(src)?.[1] ?? '').toLowerCase() : 'image/svg+xml';
-  const isSvg = mimeType === 'image/svg+xml';
   const rawBytes = isDataUrl ? decodeDataUrl(src) : new TextEncoder().encode(src);
-  const bytes = isSvg ? new TextEncoder().encode(ensureSvgDimensions(new TextDecoder().decode(rawBytes))) : rawBytes;
-  const { width, height } = await rasterizer.measureImage(bytes, mimeType);
+  if (mimeType !== 'image/svg+xml') {
+    const { width, height } = await rasterizer.measureImage(rawBytes, mimeType);
+    return { kind: 'raster', href: `data:${mimeType};base64,${encodeBase64(rawBytes)}`, width, height, padding: 0 };
+  }
+  const svg = ensureSvgDimensions(new TextDecoder().decode(rawBytes));
+  const [{ width, height }, vector] = await Promise.all([
+    rasterizer.measureImage(new TextEncoder().encode(svg), mimeType),
+    prepareVector(svg),
+  ]);
   return {
-    kind: isSvg ? 'svg' : 'raster',
-    href: `data:${mimeType};base64,${encodeBase64(bytes)}`,
+    kind: 'svg',
+    href: `data:${mimeType};base64,${encodeBase64(new TextEncoder().encode(vector.svg))}`,
     width,
     height,
+    padding: vector.padding,
+  };
+}
+
+/** `frame` grown by the image's padding on each edge: where its prepared artwork draws. */
+function padFrame(frame: Placement, padding: number): Placement {
+  if (!padding) {
+    return frame;
+  }
+  const padX = frame.width * padding;
+  const padY = frame.height * padding;
+  return {
+    x: frame.x - padX,
+    y: frame.y - padY,
+    width: frame.width + 2 * padX,
+    height: frame.height + 2 * padY,
   };
 }
 
@@ -234,9 +257,14 @@ function rasterizeSquircle(rasterizer: Rasterizer, size: number, transform = '')
 
 const MaxEnclosureCacheEntries = 5;
 
-function rememberEnclosure<Key, Value>(cache: Map<Key, Value>, key: Key, value: Value) {
+function rememberEnclosure<Key, Value>(
+  cache: Map<Key, Value>,
+  key: Key,
+  value: Value,
+  limit: number = MaxEnclosureCacheEntries,
+) {
   cache.set(key, value);
-  if (cache.size > MaxEnclosureCacheEntries) {
+  if (cache.size > limit) {
     const oldest = cache.keys().next();
     if (!oldest.done) {
       cache.delete(oldest.value);
@@ -268,6 +296,7 @@ function getSquircleMask(rasterizer: Rasterizer, size: number) {
 // ── Content ──
 
 interface LayerContent {
+  readonly sharedBase?: boolean;
   readonly surface: Surface;
   /** Paint alpha is separate from the artwork's silhouette for glass edge detection. */
   readonly paintAlpha?: number | Float32Array | undefined;
@@ -279,9 +308,14 @@ function contentBytes({ surface, paintAlpha }: LayerContent) {
   return surface.data.byteLength + (typeof paintAlpha === 'object' ? paintAlpha.byteLength : 0);
 }
 
-const MaxPreviewContentBytes = 64 * 1024 * 1024;
+// Two full 896px glass layers on a 2× display can use 98 MiB. Allocate
+// only for the current working set and discard it on zoom or resize.
+const MaxPreviewContentBytes = 100 * 1024 * 1024;
+// Artwork, shading, shadow and a full-size distance field. Above 1280px
+// a single glass layer exceeds the budget, so byte previews reuse planes in place.
+const GlassBytesPerPixel = 4 * 4 * Float32Array.BYTES_PER_ELEMENT;
 
-// When large layers overflow the layer cache, reuse one exact composite.
+// Keep one unfinished composite per preview or export engine.
 const MaxPreviewPrefixBytes = 128 * 1024 * 1024;
 
 interface PreviewPrefix {
@@ -297,17 +331,18 @@ interface PreviewComposition {
   readonly prefix: PreviewPrefix | undefined;
 }
 
+const ExportPrefixes = new WeakMap<ImageEngine, PreviewPrefixCache>();
+
 class PreviewPrefixCache {
   #previous: PreviewComposition | undefined;
+  // A bare export can follow its rounded counterpart after other target sizes.
+  // Store only the finished square pixels, never another floating-point drawing.
+  plate?: { key: string; opaque: boolean; implicit: boolean };
+  unmasked?: { key: string; pixels: PixelBuffer };
 
   plan(scene: string, layers: ReadonlyArray<SceneLayer>, size: number, hasSeparateBackground: boolean) {
     const bytes = size * size * 4 * Float32Array.BYTES_PER_ELEMENT;
-    if (
-      hasSeparateBackground ||
-      size <= MinRenderSize ||
-      bytes * layers.length <= MaxPreviewContentBytes ||
-      bytes > MaxPreviewPrefixBytes
-    ) {
+    if (hasSeparateBackground || !layers.length || bytes > MaxPreviewPrefixBytes) {
       this.#previous = undefined;
       return;
     }
@@ -318,9 +353,18 @@ class PreviewPrefixCache {
     while (previous && shared < keys.length && keys[shared] === previous.layers[shared]) {
       shared++;
     }
-    const captureAt = previous ? Math.min(shared, keys.length - 1) : keys.length - 1;
-    const reusable = previous?.prefix && previous.prefix.index <= captureAt ? previous.prefix : undefined;
+    // If the bottom layer changed, start a new stack for subsequent edits.
+    const captureAt = shared ? Math.min(shared, keys.length - 1) : keys.length - 1;
+    const reusable = previous?.prefix && previous.prefix.index <= shared ? previous.prefix : undefined;
     return { scene, keys, reusable, captureAt };
+  }
+
+  // A frame reads the old prefix synchronously, before the next await.
+  // Lease its storage to just this frame when replacing the prefix.
+  takeSurface(size: number) {
+    const surface = this.#previous?.prefix?.surface;
+    this.#previous = undefined;
+    return surface?.width === size ? surface : undefined;
   }
 
   commit(frame: PreviewComposition) {
@@ -346,11 +390,30 @@ interface CompositedFeed {
 }
 
 class PreviewLayerCache {
+  active = false;
   readonly prefix = new PreviewPrefixCache();
   readonly shadows = new WeakMap<LayerContent, ShadowGeometry>();
   readonly renders = new WeakMap<LayerContent, CachedLayerRender>();
+  readonly compact: boolean;
+  constructor(compact = false) {
+    this.compact = compact;
+  }
+  workspace?: WeakRef<RenderWorkspace>;
+  readonly #detached = new Map<'shade' | 'shadow' | 'layer', WeakRef<Surface>>();
+
+  takeOutput(kind: 'shade' | 'shadow' | 'layer', size: number) {
+    const plane = this.#detached.get(kind)?.deref();
+    this.#detached.delete(kind);
+    if (plane?.width === size) {
+      plane.data.fill(0);
+      // Distance fields are keyed by surface identity. Reuse the underlying
+      // bytes, but let the previous artwork and its field be collected.
+      return { ...plane };
+    }
+  }
+
   readonly #feeds = new WeakMap<RenderedLayer, CompositedFeed>();
-  readonly #contents = new Map<string, LayerContent>();
+  readonly #contents = new Map<string, { content: LayerContent; bytes: number }>();
   #bytes = 0;
 
   get(key: string) {
@@ -359,23 +422,74 @@ class PreviewLayerCache {
       this.#contents.delete(key);
       this.#contents.set(key, content);
     }
-    return content;
+    return content?.content;
   }
 
-  set(key: string, content: LayerContent) {
-    const bytes = contentBytes(content);
+  set(key: string, content: LayerContent, glass: GlassState, colorMode: boolean) {
+    // Flat Clear layers retain a separate encoded mask. Glass layers keep
+    // their shading, distance field and, when enabled, a shadow.
+    const extra = glass.enabled ? 2 + Number(glass.shadow.enabled && glass.shadow.value > 0) : Number(!colorMode);
+    // Duplicates may share geometry but have different materials. Account
+    // for the most expensive one until this placement leaves the cache.
+    const previous = this.#contents.get(key)?.bytes ?? 0;
+    const bytes = Math.max(previous, contentBytes(content) + extra * content.surface.data.byteLength);
+    this.#bytes -= previous;
     if (bytes > MaxPreviewContentBytes) {
+      this.#contents.delete(key);
       return;
     }
-    this.#contents.set(key, content);
+    this.#contents.set(key, { content, bytes });
     this.#bytes += bytes;
     for (const [oldest, entry] of this.#contents) {
       if (this.#bytes <= MaxPreviewContentBytes) {
         break;
       }
-      this.#bytes -= contentBytes(entry);
-      this.#contents.delete(oldest);
+      this.discard(oldest, entry);
     }
+  }
+
+  // A drag can produce dozens of placements of the same layer. Evict
+  // superseded placements before allocating their replacements, protecting
+  // every layer still used by the current frame, including duplicates.
+  beginFrame(layers: ReadonlyArray<SceneLayer>, scene: Scene) {
+    if (!this.#contents.size) {
+      return;
+    }
+    const keys = new Set<string>();
+    for (const layer of scene.cache ? layers : []) {
+      if (layer.kind === 'group') {
+        for (const child of layer.children) {
+          keys.add(contentKey(child, scene));
+        }
+      } else {
+        keys.add(contentKey(layer, scene));
+      }
+    }
+    for (const [key, entry] of this.#contents) {
+      if (!keys.has(key)) {
+        this.discard(key, entry);
+      }
+    }
+  }
+
+  private discard(key: string, { content, bytes }: { content: LayerContent; bytes: number }) {
+    this.#bytes -= bytes;
+    this.#contents.delete(key);
+    // The shared base may outlive this placement in the raster cache.
+    releaseLayerField(content.surface);
+    if (!content.sharedBase) {
+      this.#detached.set('layer', new WeakRef(content.surface));
+    }
+    const rendered = this.renders.get(content)?.rendered;
+    if (rendered && rendered.surface !== content.surface) {
+      this.#detached.set('shade', new WeakRef(rendered.surface));
+    }
+    const shadow = this.shadows.get(content);
+    if (shadow) {
+      this.#detached.set('shadow', new WeakRef(shadow.surface));
+    }
+    this.renders.delete(content);
+    this.shadows.delete(content);
   }
 
   /** An unchanged prefix of composite operations gives the next glass layer the same sampled background. */
@@ -401,50 +515,97 @@ class PreviewLayerCache {
   }
 }
 
-interface BaseImage {
-  readonly surface: Surface;
-  readonly ink: PixelRect;
+// Exports and byte previews consume layers sequentially. Once positioned, the base raster
+// is no longer needed, so the shadow can use its slot. The glass pass
+// similarly overwrites the artwork after uploading it to Skia.
+class RenderWorkspace {
+  readonly #slots = new Map<'icon' | 'layer' | 'shadow', Surface>();
+
+  take(slot: 'icon' | 'layer' | 'shadow', size: number, clear = true) {
+    const known = this.#slots.get(slot);
+    if (known?.width === size) {
+      if (clear) {
+        known.data.fill(0);
+      }
+      return known;
+    }
+    const next = createSurface(size);
+    this.#slots.set(slot, next);
+    return next;
+  }
 }
 
-const BaseImageCache = new WeakMap<Rasterizer, Map<string, Promise<BaseImage>>>();
+// Let idle engines give back all three planes under memory pressure.
+const IdleExports = new WeakMap<ImageEngine, WeakRef<RenderWorkspace>>();
+
+type BaseImage = { readonly surface: Surface; readonly ink: PixelRect } | { readonly pixels: PixelBuffer };
+
+// Count actual padded dimensions, including the 4× cost of float previews.
+const MaxBaseImageBytes = 64 * 1024 * 1024;
+const BaseImageCache = new WeakMap<Rasterizer, Map<string, { image: Promise<BaseImage>; bytes: number }>>();
 // Base rasters above the master size are expensive and only needed for the current zoom.
 const MaxCachedBaseImages = 16;
 const MaxCachedLargeBaseImages = 4;
+// For heavy strokes draw straight into the output instead of allocating an oversized intermediate.
+const MaxCachedPadding = 0.125;
 
-/** Caches unplaced rasterized layer artwork at `(fitWidth × fitHeight)` so moves/scales skip main-thread round-trips. */
-function getBaseImageSurface(rasterizer: Rasterizer, image: LoadedImage, width: number, height: number) {
+/**
+ * Caches unplaced rasterized layer artwork at `(fitWidth × fitHeight)`, grown by its padding, so moves/scales skip
+ * main-thread round-trips.
+ */
+function getBaseImageSurface(
+  rasterizer: Rasterizer,
+  image: LoadedImage,
+  width: number,
+  height: number,
+  compact: boolean,
+) {
   let cache = BaseImageCache.get(rasterizer);
   if (!cache) {
     cache = new Map();
     BaseImageCache.set(rasterizer, cache);
   }
-  const w = Math.max(1, Math.round(width));
-  const h = Math.max(1, Math.round(height));
-  const key = `${w}x${h}:${image.href}`;
+  const drawn = padFrame({ x: 0, y: 0, width, height }, image.padding);
+  const w = Math.max(1, Math.round(drawn.width));
+  const h = Math.max(1, Math.round(drawn.height));
+  const key = `${compact}:${w}x${h}:${image.href}`;
   const known = cache.get(key);
   if (known) {
     cache.delete(key);
     cache.set(key, known);
-    return known;
+    return known.image;
   }
   const pending = rasterizeImage(rasterizer, image.href, w, h, { x: 0, y: 0, width: w, height: h })
-    .then((pixels) => {
+    .then((pixels): BaseImage => {
+      if (compact) {
+        return { pixels };
+      }
       const surface = surfaceFromPixels(pixels);
       return { surface, ink: findSurfaceInk(surface) };
     })
     .catch((error: unknown) => {
-      cache.delete(key);
+      if (cache.get(key)?.image === pending) {
+        cache.delete(key);
+      }
       throw error;
     });
-  cache.set(key, pending);
-  const limit = Math.max(w, h) > MinRenderSize ? MaxCachedLargeBaseImages : MaxCachedBaseImages;
-  while (cache.size > limit) {
-    const oldest = cache.keys().next().value;
-    if (oldest === undefined) {
+  const bytes = w * h * 4 * (compact ? 1 : Float32Array.BYTES_PER_ELEMENT);
+  if (bytes > MaxBaseImageBytes) {
+    return pending;
+  }
+  const limit = Math.max(width, height) > MinRenderSize ? MaxCachedLargeBaseImages : MaxCachedBaseImages;
+  let total = bytes;
+  for (const entry of cache.values()) {
+    total += entry.bytes;
+  }
+  for (const [oldest, entry] of cache) {
+    if (cache.size < limit && total <= MaxBaseImageBytes) {
       break;
     }
     cache.delete(oldest);
+    total -= entry.bytes;
   }
+  cache.set(key, { image: pending, bytes });
   return pending;
 }
 
@@ -454,6 +615,8 @@ async function buildContent(
   layer: ImageLayer,
   size: number,
   adaptBg: Surface | undefined,
+  workspace?: RenderWorkspace,
+  cache?: PreviewLayerCache,
 ): Promise<LayerContent> {
   const scale = layer.layout.scale / 100;
   const offsetX = (layer.layout.x / 100) * size;
@@ -472,27 +635,53 @@ async function buildContent(
     const fit = image.width > 0 && image.height > 0 ? Math.min(size / image.width, size / image.height) : 1;
     const width = image.width > 0 ? image.width * fit : size;
     const height = image.height > 0 ? image.height * fit : size;
-    const frame = place((size - width) / 2, (size - height) / 2, width, height);
+    const frame = padFrame(place((size - width) / 2, (size - height) / 2, width, height), image.padding);
     const adapt =
       adaptBg !== undefined &&
       (fill.type === 'none' ? image.kind === 'svg' && (await isLightArt(rasterizer, image)) : isLightFill(fill));
     // Reuse a cached base raster when not upscaling past `size` (avoids worker→main-thread readbacks on move/scale).
     let surface: Surface;
-    if (!rotation && frame.width <= size && frame.height <= size) {
-      const { surface: base, ink } = await getBaseImageSurface(rasterizer, image, width, height);
+    if (!rotation && image.padding <= MaxCachedPadding && width * scale <= size && height * scale <= size) {
+      const source = await getBaseImageSurface(rasterizer, image, width, height, !!workspace);
+      const raster = 'pixels' in source ? source.pixels : source.surface;
+      const fullSize = raster.width === size && raster.height === size;
       const isIdentity =
-        base.width === size &&
-        base.height === size &&
+        fullSize &&
         Math.abs(frame.x) < 1e-6 &&
         Math.abs(frame.y) < 1e-6 &&
         Math.abs(frame.width - size) < 1e-6 &&
         Math.abs(frame.height - size) < 1e-6;
-      if (isIdentity && fill.type === 'none' && !adapt) {
-        return { surface: base, frame };
+      if (isIdentity) {
+        if ('pixels' in source) {
+          surface = surfaceFromPixels(
+            source.pixels,
+            workspace?.take('layer', size) ?? cache?.takeOutput('layer', size),
+          );
+        } else if (fill.type === 'none' && !adapt) {
+          return { surface: source.surface, sharedBase: true, frame };
+        } else {
+          surface = cloneSurface(source.surface);
+        }
+      } else {
+        const base =
+          'pixels' in source
+            ? surfaceFromPixels(source.pixels, fullSize ? workspace?.take('shadow', size) : undefined)
+            : source.surface;
+        const ink = 'ink' in source ? source.ink : findSurfaceInk(base);
+        surface = placeSurface(
+          base,
+          size,
+          size,
+          frame,
+          ink,
+          workspace?.take('layer', size) ?? cache?.takeOutput('layer', size),
+        );
       }
-      surface = isIdentity ? cloneSurface(base) : placeSurface(base, size, size, frame, ink);
     } else {
-      surface = surfaceFromPixels(await rasterizeImage(rasterizer, image.href, size, size, frame, rotation));
+      surface = surfaceFromPixels(
+        await rasterizeImage(rasterizer, image.href, size, size, frame, rotation),
+        workspace?.take('layer', size) ?? cache?.takeOutput('layer', size),
+      );
     }
     const paintAlpha = paintContent(surface, fill, adapt ? adaptBg : undefined, canvas);
     return { surface, paintAlpha, frame: rotatedFrame(frame, rotation) };
@@ -504,7 +693,10 @@ async function buildContent(
   }
   const turn = rotation ? ` rotate(${rotation})` : '';
   const transform = `translate(${size / 2 + offsetX} ${size / 2 + offsetY})${turn} scale(${scale}) translate(${-size / 2} ${-size / 2})`;
-  const surface = surfaceFromPixels(await rasterizeSquircle(rasterizer, size, transform));
+  const surface = surfaceFromPixels(
+    await rasterizeSquircle(rasterizer, size, transform),
+    workspace?.take('layer', size) ?? cache?.takeOutput('layer', size),
+  );
   const paintAlpha = paintContent(surface, fill, adapt ? adaptBg : undefined, canvas);
   return { surface, paintAlpha, frame: rotatedFrame(canvas, rotation) };
 }
@@ -637,6 +829,7 @@ function buildLayerShadow(
   size: number,
   translucency: number,
   cache: PreviewLayerCache | undefined,
+  workspace?: RenderWorkspace,
 ): (RenderedShadow & { readonly overdraw: number }) | undefined {
   const { shadow } = layer.glass;
   if (!shadow.enabled || shadow.value <= 0) {
@@ -644,12 +837,27 @@ function buildLayerShadow(
   }
   const alpha = Math.min(1, (LayerShadow.neutralOpacity * shadow.value) / 100);
   const overdraw = Math.min(1, translucency / LayerShadow.translucencyForMaxOverdraw) * LayerShadow.maxOverdraw;
-  const geometry = cache?.shadows.get(content) ?? buildShadowGeometry(layer, content, size);
+  const geometry =
+    cache?.shadows.get(content) ??
+    buildShadowGeometry(layer, content, size, workspace?.take('shadow', size) ?? cache?.takeOutput('shadow', size));
   cache?.shadows.set(content, geometry);
   return { ...geometry, alpha, overdraw };
 }
 
-function buildShadowGeometry(layer: ImageLayer, content: LayerContent, size: number): ShadowGeometry {
+// Shadow ring construction is synchronous. Both scratch planes are dead
+// before the next layer, and the liveness of the editor need not pin them.
+const shadowScratch = new Map<'alpha' | 'outside', WeakRef<Float32Array<ArrayBuffer>>>();
+function shadowPlane(slot: 'alpha' | 'outside', length: number) {
+  const prior = shadowScratch.get(slot)?.deref();
+  if (prior && prior.length >= length) {
+    return prior.subarray(0, length).fill(0);
+  }
+  const next = new Float32Array(length);
+  shadowScratch.set(slot, new WeakRef(next));
+  return next;
+}
+
+function buildShadowGeometry(layer: ImageLayer, content: LayerContent, size: number, target?: Surface): ShadowGeometry {
   const work = Math.min(size, ShadowWorkSize);
   const q = work / size;
   const u = work / CanvasPoints;
@@ -663,127 +871,93 @@ function buildShadowGeometry(layer: ImageLayer, content: LayerContent, size: num
   const dx = inside ? Math.round((layer.layout.x / 100) * size) : 0;
   const dy = inside ? Math.round((layer.layout.y / 100) * size) : 0;
 
-  const artAlpha = placeAlphaFromSurface(content.surface, side, side, {
-    x: pad - dx * q,
-    y: pad - dy * q,
-    width: work,
-    height: work,
-  });
+  const artAlpha = placeAlphaFromSurface(
+    content.surface,
+    side,
+    side,
+    {
+      x: pad - dx * q,
+      y: pad - dy * q,
+      width: work,
+      height: work,
+    },
+    shadowPlane('alpha', side * side),
+  );
 
-  const outside = new Float32Array(side * side);
-  const satStride = side + 1;
-  const outsideSat = new Float64Array(satStride * satStride);
+  // Only the ring surrounding nonempty artwork contributes to a shadow. Include
+  // its bilinear halo but leave the rest of the work plane unallocated.
   let artMinX = side;
   let artMinY = side;
   let artMaxX = -1;
   let artMaxY = -1;
   for (let y = 0; y < side; y++) {
-    const rowOffset = y * side;
-    const satRow = (y + 1) * satStride;
-    const satPrev = y * satStride;
-    const yCovered = inside || (y >= pad && y < pad + work);
-    let rowSum = 0;
-    for (let x = 0; x < side; x++) {
-      const a = artAlpha[rowOffset + x] ?? 0;
-      if (a > 0) {
-        if (x < artMinX) {
-          artMinX = x;
-        }
-        if (x > artMaxX) {
-          artMaxX = x;
-        }
-        if (y < artMinY) {
-          artMinY = y;
-        }
-        if (y > artMaxY) {
-          artMaxY = y;
-        }
-      }
-      const outVal = yCovered && (inside || (x >= pad && x < pad + work)) ? 1 - a : 0;
-      outside[rowOffset + x] = outVal;
-      rowSum += outVal;
-      outsideSat[satRow + x + 1] = (outsideSat[satPrev + x + 1] ?? 0) + rowSum;
+    const row = y * side;
+    let left = 0;
+    while (left < side && !artAlpha[row + left]) {
+      left++;
+    }
+    if (left === side) {
+      continue;
+    }
+    let right = side - 1;
+    while (right > left && !artAlpha[row + right]) {
+      right--;
+    }
+    artMinX = Math.min(left, artMinX);
+    artMaxX = Math.max(right, artMaxX);
+    artMinY = Math.min(y, artMinY);
+    artMaxY = y;
+  }
+  if (artMaxX < 0) {
+    return { surface: target ?? createSurface(size), rect: { x0: 0, y0: 0, x1: 0, y1: 0 } };
+  }
+  const ringReach = Math.ceil(ring) + 1;
+  const originX = artMinX - ringReach;
+  const originY = artMinY - ringReach;
+  const stride = artMaxX + ringReach + 1 - originX;
+  const rows = artMaxY + ringReach + 1 - originY;
+  const outside = shadowPlane('outside', stride * rows);
+  const clipStart = inside ? 0 : pad;
+  const clipEnd = side - clipStart;
+  const fromX = Math.max(clipStart - originX, 0);
+  const toX = Math.min(clipEnd - originX, stride);
+  for (let y = 0; y < rows; y++) {
+    const srcY = originY + y;
+    if (srcY < clipStart) {
+      continue;
+    }
+    if (srcY >= clipEnd) {
+      break;
+    }
+    const row = y * stride;
+    const src = srcY * side + originX;
+    for (let x = fromX; x < toX; x++) {
+      outside[row + x] = 1 - (artAlpha[src + x] ?? 0);
     }
   }
 
-  if (artMaxX < 0) {
-    return { surface: createSurface(size), rect: { x0: 0, y0: 0, x1: 0, y1: 0 } };
-  }
-
-  const offsetsX = new Float32Array(ShadowRingCount);
-  const offsetsY = new Float32Array(ShadowRingCount);
+  // A ring's bilinear sample offsets and fractions are identical at every integer pixel.
+  const offsets = new Int32Array(ShadowRingCount);
+  const fractionsX = new Float64Array(ShadowRingCount);
+  const fractionsY = new Float64Array(ShadowRingCount);
   for (let i = 1; i < ShadowRingCount; i++) {
-    offsetsX[i] = (ShadowUnitOffsetsX[i] ?? 0) * ring;
-    offsetsY[i] = (ShadowUnitOffsetsY[i] ?? 0) * ring;
+    const x = -Math.fround((ShadowUnitOffsetsX[i] ?? 0) * ring);
+    const y = -Math.fround((ShadowUnitOffsetsY[i] ?? 0) * ring);
+    offsets[i] = Math.floor(y) * stride + Math.floor(x);
+    fractionsX[i] = x - Math.floor(x);
+    fractionsY[i] = y - Math.floor(y);
   }
-  const ringReach = Math.ceil(ring) + 1;
-  const plane = new Float32Array(side * side);
-  let planeMinX = side;
-  let planeMinY = side;
-  let planeMaxX = -1;
-  let planeMaxY = -1;
-
+  // The ring replaces the artwork alpha in place.
+  const plane = artAlpha;
+  shadowRing(plane, side, artMinX, artMinY, outside, stride, ringReach, offsets, fractionsX, fractionsY);
+  let planeMinX = side,
+    planeMinY = side,
+    planeMaxX = -1,
+    planeMaxY = -1;
   for (let y = artMinY; y <= artMaxY; y++) {
-    const rowOffset = y * side;
-    const sy0 = y > ringReach ? y - ringReach : 0;
-    const sy1 = y + ringReach + 1 < side ? y + ringReach + 1 : side;
-    const satRow0 = sy0 * satStride;
-    const satRow1 = sy1 * satStride;
     for (let x = artMinX; x <= artMaxX; x++) {
-      const index = rowOffset + x;
-      const a = artAlpha[index] ?? 0;
-      if (a <= 0) {
-        continue;
-      }
-      const sx0 = x > ringReach ? x - ringReach : 0;
-      const sx1 = x + ringReach + 1 < side ? x + ringReach + 1 : side;
-      const outsideSum =
-        (outsideSat[satRow1 + sx1] ?? 0) -
-        (outsideSat[satRow0 + sx1] ?? 0) -
-        (outsideSat[satRow1 + sx0] ?? 0) +
-        (outsideSat[satRow0 + sx0] ?? 0);
-      if (outsideSum <= 1e-6) {
-        continue;
-      }
-      let clear = 1 - (outside[index] ?? 0);
-      if (clear > 0) {
-        for (let k = 1; k < ShadowRingCount; k++) {
-          const px = x - (offsetsX[k] ?? 0);
-          const py = y - (offsetsY[k] ?? 0);
-          const left = Math.floor(px);
-          const top = Math.floor(py);
-          const fx = px - left;
-          const fy = py - top;
-          const invFx = 1 - fx;
-          const invFy = 1 - fy;
-          let s = 0;
-          if (top >= 0 && top < side) {
-            const tRow = top * side;
-            if (left >= 0 && left < side) {
-              s += (outside[tRow + left] ?? 0) * invFx * invFy;
-            }
-            if (left + 1 >= 0 && left + 1 < side) {
-              s += (outside[tRow + left + 1] ?? 0) * fx * invFy;
-            }
-          }
-          if (top + 1 >= 0 && top + 1 < side) {
-            const bRow = (top + 1) * side;
-            if (left >= 0 && left < side) {
-              s += (outside[bRow + left] ?? 0) * invFx * fy;
-            }
-            if (left + 1 >= 0 && left + 1 < side) {
-              s += (outside[bRow + left + 1] ?? 0) * fx * fy;
-            }
-          }
-          clear *= 1 - s;
-          if (clear <= 0) {
-            break;
-          }
-        }
-      }
-      const val = a * (1 - clear);
+      const val = plane[y * side + x] ?? 0;
       if (val > 0) {
-        plane[index] = val;
         if (x < planeMinX) {
           planeMinX = x;
         }
@@ -801,7 +975,7 @@ function buildShadowGeometry(layer: ImageLayer, content: LayerContent, size: num
   }
 
   if (planeMaxX < 0) {
-    return { surface: createSurface(size), rect: { x0: 0, y0: 0, x1: 0, y1: 0 } };
+    return { surface: target ?? createSurface(size), rect: { x0: 0, y0: 0, x1: 0, y1: 0 } };
   }
 
   const blurMargin = Math.ceil(3 * blurPx) + 2;
@@ -826,6 +1000,7 @@ function buildShadowGeometry(layer: ImageLayer, content: LayerContent, size: num
       height: side / q,
     },
     blurRect,
+    target,
   );
   return placed;
 }
@@ -833,6 +1008,7 @@ function buildShadowGeometry(layer: ImageLayer, content: LayerContent, size: num
 // ── Layer ──
 
 interface Scene {
+  readonly workspace?: RenderWorkspace;
   readonly size: number;
   readonly mode: AppearanceMode;
   readonly colorMode: boolean;
@@ -865,19 +1041,24 @@ function resolvePlacement(
   return colorMode && iconBright ? 'inside' : 'outside';
 }
 
-/** Liquid Composer's `renderLayerToCanvas` with the WebGL2 glass pass. */
+function contentKey(layer: ImageLayer, scene: Scene) {
+  return JSON.stringify([scene.size, scene.adaptKey, layer.image?.href, layer.layout, layer.fill]);
+}
+
 async function getLayerContent(layer: ImageLayer, scene: Scene) {
-  const { rasterizer, size, adaptBg, adaptKey, cache } = scene;
+  const { rasterizer, size, adaptBg, cache } = scene;
   if (!cache) {
-    return buildContent(rasterizer, layer, size, adaptBg);
+    return buildContent(rasterizer, layer, size, adaptBg, scene.workspace);
   }
-  const key = JSON.stringify([size, adaptKey, layer.image?.href, layer.layout, layer.fill]);
+  const key = contentKey(layer, scene);
   const known = cache.get(key);
   if (known) {
+    // Toggling glass changes the cost even when the artwork stays the same.
+    cache.set(key, known, layer.glass, scene.colorMode);
     return known;
   }
-  const content = await buildContent(rasterizer, layer, size, adaptBg);
-  cache.set(key, content);
+  const content = await buildContent(rasterizer, layer, size, adaptBg, undefined, cache);
+  cache.set(key, content, layer.glass, scene.colorMode);
   return content;
 }
 
@@ -898,7 +1079,15 @@ async function renderLayer(
   if (known && known.feed === feed && known.material === material) {
     return known.rendered;
   }
-  const rendered = shadeLayer(layer, content, scene, background, shadowOpacity);
+  // Cached shading has already been composited into an independent frame.
+  // Only recycle a private output, never a surface shared with the artwork.
+  let output: Surface | undefined;
+  if (layer.glass.enabled && known && known.rendered.surface !== content.surface) {
+    cache.renders.delete(content);
+    output = known.rendered.surface;
+    output.data.fill(0);
+  }
+  const rendered = shadeLayer(layer, content, scene, background, shadowOpacity, output);
   cache.renders.set(content, { material, feed, rendered });
   return rendered;
 }
@@ -909,6 +1098,7 @@ function shadeLayer(
   scene: Scene,
   background: Surface,
   shadowOpacity: number,
+  output?: Surface,
 ): RenderedLayer {
   const { size, colorMode } = scene;
   const { glass } = layer;
@@ -917,7 +1107,7 @@ function shadeLayer(
   }
 
   const translucency = glass.translucency.enabled ? clamp01(glass.translucency.value / 100) : 0;
-  const shadow = buildLayerShadow(layer, content, size, translucency, scene.cache);
+  const shadow = buildLayerShadow(layer, content, size, translucency, scene.cache, scene.workspace);
   const u = size / CanvasPoints;
   const fx = glass.effects;
   const strength = fx.refraction / 100;
@@ -954,6 +1144,8 @@ function shadeLayer(
     shadow?.surface,
     params,
     scene.cache !== undefined,
+    getSkia(),
+    scene.workspace ? content.surface : (output ?? scene.cache?.takeOutput('shade', size)),
   );
   return { surface, shadow, rect };
 }
@@ -962,8 +1154,25 @@ function shadeLayer(
 
 /** Reuse unchanged artwork and shadow geometry across successive preview frames. */
 export function createIconPreviewRenderer(rasterizer: Rasterizer) {
-  const cache = new PreviewLayerCache();
-  return (recipe: NativeRecipe, options: IconRenderOptions) => renderSurface(recipe, options, rasterizer, cache);
+  return createPreviewSession(rasterizer, (surface) => surface);
+}
+
+function createPreviewSession<T>(rasterizer: Rasterizer, finish: (surface: Surface) => T, compact = false) {
+  // Sidebar and variant thumbnails arrive between edits. Give them a separate
+  // working set so changing their size cannot evict the canvas or its prefix.
+  const canvas = new PreviewLayerCache(compact);
+  const thumbnails = new PreviewLayerCache(compact);
+  return async (recipe: NativeRecipe, options: IconRenderOptions) => {
+    const cache = options.size < 256 ? thumbnails : canvas;
+    // Concurrent callers must never overwrite an in-flight layer's pixels.
+    const frame = cache.active ? new PreviewLayerCache(compact) : cache;
+    frame.active = true;
+    try {
+      return finish(await renderSurface(recipe, options, rasterizer, frame));
+    } finally {
+      frame.active = false;
+    }
+  };
 }
 
 /** Converts a premultiplied float surface [0, 1] directly to straight 8-bit RGBA for zero-copy canvas display. */
@@ -972,6 +1181,13 @@ function surfaceToStraightRgba(data: Float32Array): Uint8ClampedArray<ArrayBuffe
   for (let index = 0; index < data.length; index += 4) {
     const alpha = data[index + 3] ?? 0;
     if (alpha <= 0) {
+      continue;
+    }
+    if (alpha === 1) {
+      output[index] = ((data[index] ?? 0) * 255 + 0.5) | 0;
+      output[index + 1] = ((data[index + 1] ?? 0) * 255 + 0.5) | 0;
+      output[index + 2] = ((data[index + 2] ?? 0) * 255 + 0.5) | 0;
+      output[index + 3] = 255;
       continue;
     }
     const clampedAlpha = alpha > 1 ? 1 : alpha;
@@ -984,6 +1200,31 @@ function surfaceToStraightRgba(data: Float32Array): Uint8ClampedArray<ArrayBuffe
   return output;
 }
 
+/** Only discard an explicit plate from the cache key when it produces the exact implicit background. */
+function matchesSolidBackground(plate: Surface, gradient: LinearGradient) {
+  const color = gradient.stops[0]?.color;
+  if (!color || gradient.stops.some((stop) => stop.color !== color)) {
+    return false;
+  }
+  const [r, g, b] = parseColor(color).map(Math.fround);
+  const data = plate.data;
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i] !== r || data[i + 1] !== g || data[i + 2] !== b || data[i + 3] !== 1) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isOpaque(surface: Surface) {
+  for (let i = 3; i < surface.data.length; i += 4) {
+    if (surface.data[i] !== 1) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** Renders `recipe` at exactly `options.size` with `rasterizer` drawing its images, as a premultiplied surface. */
 export function renderIconSurface(
   recipe: NativeRecipe,
@@ -993,15 +1234,36 @@ export function renderIconSurface(
   return renderSurface(recipe, options, rasterizer);
 }
 
+function renderSurface(
+  recipe: NativeRecipe,
+  options: IconRenderOptions,
+  rasterizer: Rasterizer,
+  cache?: PreviewLayerCache,
+): Promise<Surface>;
+function renderSurface(
+  recipe: NativeRecipe,
+  options: IconRenderOptions,
+  rasterizer: Rasterizer,
+  cache: undefined,
+  prefixes: PreviewPrefixCache | undefined,
+  workspace: RenderWorkspace,
+): Promise<PixelBuffer>;
 async function renderSurface(
   recipe: NativeRecipe,
   options: IconRenderOptions,
   rasterizer: Rasterizer,
   cache?: PreviewLayerCache,
-): Promise<Surface> {
+  prefixes = cache?.prefix,
+  workspace?: RenderWorkspace,
+): Promise<Surface | PixelBuffer> {
+  // Start the artwork module while CanvasKit compiles and the SVG bounds are measured.
+  const [layers] = await Promise.all([
+    loadLayers(recipe.layers ?? [], rasterizer),
+    loadSkia(),
+    import('./skia-artwork.ts'),
+  ]);
   const { size, mode, bare, adaptDarkArtwork = true } = options;
   const isClear = mode === 'clear' || mode === 'clearDark';
-  const layers = await loadLayers(recipe.layers ?? [], rasterizer);
 
   const hasVisibleGroup = layers.some((layer) => layer.visible && layer.kind === 'group');
   const gradient = getBackgroundGradient(recipe.background);
@@ -1011,19 +1273,72 @@ async function renderSurface(
   // Bare compositions already include their plate in the layer stack. Sampling a second
   // copy underneath it would increase the opacity of translucent colors behind glass.
   const emptyBase = bare && transparent;
-  const separateRunningBg = (bare && !transparent) || hasVisibleGroup;
-  const sceneKey = cache ? JSON.stringify([mode, size, emptyBase ? null : gradient, adaptDarkArtwork]) : '';
-  const plan = cache?.prefix.plan(sceneKey, layers, size, separateRunningBg);
+  // A normal, fully opaque plate replaces every background pixel. Square and
+  // squircle exports can then share the drawing before enclosure lighting.
+  const bottom = layers[0];
+  let plate: LayerContent | undefined;
+  let opaquePlate = false;
+  let implicit = false;
+  if (
+    prefixes &&
+    !cache &&
+    !hasVisibleGroup &&
+    mode === 'default' &&
+    !transparent &&
+    bottom?.kind === 'layer' &&
+    bottom.visible &&
+    !bottom.glass.enabled &&
+    bottom.opacity === 100 &&
+    bottom.blendMode === 'normal'
+  ) {
+    // A reused prefix already contains this plate. Keep its classification
+    // without expanding the RGBA bytes into a float surface on every frame.
+    const key = JSON.stringify([bottom, size, gradient]);
+    if (prefixes.plate?.key === key) {
+      opaquePlate = prefixes.plate.opaque;
+      implicit = prefixes.plate.implicit;
+    } else {
+      plate = await buildContent(rasterizer, bottom, size, undefined, workspace);
+      opaquePlate = isOpaque(plate.surface);
+      implicit = opaquePlate && matchesSolidBackground(plate.surface, gradient);
+      prefixes.plate = { key, opaque: opaquePlate, implicit };
+    }
+  }
+  const separateRunningBg = (bare && !transparent && !opaquePlate) || hasVisibleGroup;
+  const sceneKey =
+    cache || prefixes
+      ? JSON.stringify([mode, size, emptyBase ? null : gradient, adaptDarkArtwork, transparent, foregroundOnly])
+      : '';
+  const plan = prefixes?.plan(sceneKey, layers, size, separateRunningBg);
+  let drawingKey: string | undefined;
+  if (plan && prefixes && !cache && mode === 'default' && !transparent && (opaquePlate || !bare)) {
+    drawingKey = JSON.stringify([sceneKey, implicit ? plan.keys.slice(1) : plan.keys]);
+    if (bare && prefixes.unmasked?.key === drawingKey) {
+      const pixels = prefixes.unmasked.pixels;
+      return { ...pixels, data: pixels.data.slice() };
+    }
+  }
   const reuse = plan?.reusable;
-  const glassBg = reuse
-    ? cloneSurface(reuse.surface)
-    : emptyBase
-      ? createSurface(size)
-      : buildGlassBackground(size, mode, gradient);
+  const spare = plan && prefixes?.takeSurface(size);
+  // Byte previews can recycle the final canvas on every frame. Keep layer
+  // inputs separate for incremental shading while a glass layer fits the
+  // budget. Large previews and batch exports overwrite layers in place.
+  const retainLayers = cache && (!cache.compact || size * size * GlassBytesPerPixel <= MaxPreviewContentBytes);
+  const planes = cache?.compact ? (cache.workspace?.deref() ?? new RenderWorkspace()) : workspace;
+  if (cache?.compact && planes) {
+    cache.workspace = new WeakRef(planes);
+  }
+  const glassBg = planes?.take('icon', size, !reuse) ?? createSurface(size);
+  if (reuse) {
+    glassBg.data.set(reuse.surface.data);
+  } else if (!emptyBase) {
+    buildGlassBackground(size, mode, gradient, glassBg);
+  }
   const iconBright = reuse?.iconBright ?? getCornerLuma(glassBg) >= ChicletMinBrightLuma;
   const adaptBg =
     mode === 'dark' && adaptDarkArtwork && !foregroundOnly ? getAdaptBackground(gradient, size) : undefined;
   const scene: Scene = {
+    workspace: retainLayers ? undefined : planes,
     size,
     mode,
     colorMode: !isClear,
@@ -1031,19 +1346,22 @@ async function renderSurface(
     iconBright,
     adaptBg,
     adaptKey: adaptBg ? gradient : null,
-    cache,
+    cache: retainLayers ? cache : undefined,
     rasterizer,
   };
 
+  cache?.beginFrame(layers, scene);
   const icon = !separateRunningBg ? glassBg : bare ? createSurface(size) : cloneSurface(glassBg);
   const runningBg = separateRunningBg ? glassBg : icon;
   let feedKey: GlassFeed = reuse?.feed ?? sceneKey;
   let prefix = reuse;
 
   for (let index = reuse?.index ?? 0; index < layers.length; index++) {
-    if (plan?.captureAt === index && index > 0 && prefix?.index !== index) {
+    if (plan?.captureAt === index && prefix?.index !== index && (index > 0 || (cache && !emptyBase))) {
       const feed = Symbol();
-      prefix = { index, surface: cloneSurface(icon), iconBright, feed };
+      const surface = spare ?? createSurface(size);
+      surface.data.set(icon.data);
+      prefix = { index, surface, iconBright, feed };
       feedKey = feed;
     }
     const layer = layers[index];
@@ -1055,7 +1373,10 @@ async function renderSurface(
       continue;
     }
     if (layer.kind === 'layer') {
-      const rendered = await renderLayer(layer, scene, runningBg, opacity, layer.glass.enabled ? feedKey : undefined);
+      const rendered: RenderedLayer =
+        index === 0 && plate
+          ? { surface: plate.surface, shadow: undefined }
+          : await renderLayer(layer, scene, runningBg, opacity, layer.glass.enabled ? feedKey : undefined);
       if (rendered.shadow) {
         composite(icon, rendered.shadow.surface, 'multiply', rendered.shadow.alpha * opacity, rendered.shadow.rect);
         if (separateRunningBg) {
@@ -1079,6 +1400,7 @@ async function renderSurface(
     }
 
     const group = createSurface(size);
+    let hasSiblings = false;
     for (const child of layer.children) {
       if (!child.visible) {
         continue;
@@ -1098,11 +1420,16 @@ async function renderSurface(
         const shadowAlpha = rendered.shadow.alpha * childOpacity;
         composite(icon, rendered.shadow.surface, 'multiply', shadowAlpha * opacity, rendered.shadow.rect);
         composite(runningBg, rendered.shadow.surface, 'multiply', shadowAlpha * opacity, rendered.shadow.rect);
-        const siblings = cloneSurface(rendered.shadow.surface);
-        composite(siblings, group, 'destination-in');
-        composite(group, siblings, 'multiply', shadowAlpha, rendered.shadow.rect);
+        if (hasSiblings) {
+          // Only earlier siblings receive this shadow. After both backgrounds
+          // have consumed it, a workspace shadow can be masked in place.
+          const siblings = scene.workspace ? rendered.shadow.surface : cloneSurface(rendered.shadow.surface);
+          composite(siblings, group, 'destination-in');
+          composite(group, siblings, 'multiply', shadowAlpha, rendered.shadow.rect);
+        }
       }
       composite(group, rendered.surface, child.blendMode, childOpacity, rendered.rect);
+      hasSiblings = true;
       const blendMode = layer.blendMode === 'normal' ? child.blendMode : layer.blendMode;
       composite(runningBg, rendered.surface, blendMode, childOpacity * opacity, rendered.rect);
       feedKey =
@@ -1117,6 +1444,25 @@ async function renderSurface(
     composite(icon, group, layer.blendMode, opacity);
   }
 
+  if (plan) {
+    if (drawingKey && !bare && prefixes) {
+      prefixes.unmasked = { key: drawingKey, pixels: surfaceToPixels(icon) };
+    } else if (drawingKey && bare && reuse && prefix && prefix.index < layers.length) {
+      // After reusing an underlay for a full-bleed master, keep the completed
+      // drawing in the same allocation. A matching rounded export then only
+      // needs the enclosure pass, without another glass or shadow workspace.
+      prefix.surface.data.set(icon.data);
+      prefix = { ...prefix, index: layers.length };
+    }
+    prefixes?.commit({ scene: plan.scene, layers: plan.keys, prefix });
+  }
+  await finishIcon(icon, options, rasterizer);
+  return workspace ? surfaceToPixels(icon) : icon;
+}
+
+async function finishIcon(icon: Surface, options: IconRenderOptions, rasterizer: Rasterizer) {
+  const { bare, size, mode } = options;
+  const isClear = mode === 'clear' || mode === 'clearDark';
   if (!bare && !options.flat) {
     const mask = await getSquircleMask(rasterizer, size);
     applyChicletHighlights(icon, getChicletHighlights(size, isClear, mask), isClear);
@@ -1128,9 +1474,6 @@ async function renderSurface(
     const mask = await getSquircleMask(rasterizer, size);
     applySquircleMask(icon, getSquircleKeep(size, mask));
   }
-  if (plan) {
-    cache?.prefix.commit({ scene: plan.scene, layers: plan.keys, prefix });
-  }
   return icon;
 }
 
@@ -1141,12 +1484,28 @@ export async function renderIconPng(
   engine: ImageEngine,
 ): Promise<Uint8Array> {
   const renderSize = Math.max(options.size, MinRenderSize);
-  const surface = await renderIconSurface(recipe, { ...options, size: renderSize }, engine);
-  return engine.encodeRender(surfaceToPixels(surface), options.size);
+  // One 16 MiB prefix and one 4 MiB square image per engine.
+  // Oversized exports and per-layer preview data stay out of this cache.
+  let prefixes: PreviewPrefixCache | undefined;
+  if (renderSize === MinRenderSize && ((recipe.layers?.length ?? 0) > 1 || !options.bare)) {
+    prefixes = ExportPrefixes.get(engine) ?? new PreviewPrefixCache();
+    ExportPrefixes.set(engine, prefixes);
+  }
+  // Lease exclusive buffers, including across awaits and concurrent exports.
+  const workspace = IdleExports.get(engine)?.deref() ?? new RenderWorkspace();
+  IdleExports.delete(engine);
+  let pixels: PixelBuffer;
+  try {
+    pixels = await renderSurface(recipe, { ...options, size: renderSize }, engine, undefined, prefixes, workspace);
+  } finally {
+    if (renderSize === MinRenderSize) {
+      IdleExports.set(engine, new WeakRef(workspace));
+    }
+  }
+  return engine.encodeRender(pixels, options.size);
 }
 
-function buildGlassBackground(size: number, mode: AppearanceMode, gradient: LinearGradient) {
-  const background = createSurface(size);
+function buildGlassBackground(size: number, mode: AppearanceMode, gradient: LinearGradient, background: Surface) {
   if (mode === 'clear' || mode === 'clearDark') {
     fillSolid(background, ClearMaskBackground);
   } else {
@@ -1157,7 +1516,6 @@ function buildGlassBackground(size: number, mode: AppearanceMode, gradient: Line
       height: size,
     });
   }
-  return background;
 }
 
 /** The highest Rec. 709 luma of the four plate corners, read as 8-bit like a canvas. */
@@ -1208,7 +1566,9 @@ interface ChicletAccumulators {
   readonly dark: Float32Array;
 }
 
-const ChicletCache = new Map<string, ChicletAccumulators>();
+// GPU previews and software exports can have different edge coverage at
+// the same size. Derived masks must follow the actual coverage buffer.
+const ChicletCache = new WeakMap<Float32Array, Map<boolean, ChicletAccumulators>>();
 
 /**
  * Liquid Composer's `getChicletHighlights`: for each highlight, a band inside the squircle edge times a conic
@@ -1216,8 +1576,8 @@ const ChicletCache = new Map<string, ChicletAccumulators>();
  * over the squircle's distance field.
  */
 function getChicletHighlights(size: number, clear: boolean, mask: Float32Array): ChicletAccumulators {
-  const key = `${size}:${clear}`;
-  const known = ChicletCache.get(key);
+  const cache = ChicletCache.get(mask) ?? new Map<boolean, ChicletAccumulators>();
+  const known = cache.get(clear);
   if (known) {
     return known;
   }
@@ -1225,56 +1585,65 @@ function getChicletHighlights(size: number, clear: boolean, mask: Float32Array):
   const scale = size / CanvasPoints;
   const reach = Math.max(...set.map((spec) => spec.distance)) * scale + ChicletMargin;
   const distance = buildSignedDistances(mask, size, size, { x0: 0, y0: 0, x1: size, y1: size }, reach);
-  const light = new Float32Array(size * size);
-  const dark = new Float32Array(size * size);
   const center = size / 2;
-  const specs = set.toSorted((a, b) => a.distance - b.distance || a.bias - b.bias);
-
-  for (const spec of specs) {
-    const band = createBand(spec.distance * scale, spec.bias);
-    const a0 = ChicletLightLongitude + spec.angleFromKey - Math.PI / 2;
-    const cosSpread = Math.cos((spec.spreadDeg * Math.PI) / 180);
-    const target = spec.dark ? dark : light;
-    for (let y = 0; y < size; y++) {
-      for (let x = 0; x < size; x++) {
-        const index = y * size + x;
-        const covered = band(Math.abs(distance[index] ?? reach));
-        if (covered <= 0) {
-          continue;
-        }
-        const phi = Math.atan2(y + 0.5 - center, x + 0.5 - center);
-        const conic = Math.max(0, (Math.cos(phi - a0) - cosSpread) / (1 - cosSpread));
-        const highlight = covered * conic;
-        let accumulated = target[index] ?? 0;
-        for (let remaining = spec.opacity; remaining > 0; remaining--) {
-          accumulated = Math.min(1, accumulated + Math.min(1, remaining) * highlight);
-        }
-        target[index] = accumulated;
+  const specs = set
+    .toSorted((a, b) => a.distance - b.distance || a.bias - b.bias)
+    .map((spec) => ({
+      ...spec,
+      band: createBand(spec.distance * scale, spec.bias),
+      angle: ChicletLightLongitude + spec.angleFromKey - Math.PI / 2,
+      cosSpread: Math.cos((spec.spreadDeg * Math.PI) / 180),
+    }));
+  // Only a thin band reaches the highlights. Compute the angle once per
+  // covered pixel and accumulate in the original order and float precision.
+  let capacity = 0;
+  for (let i = 0; i < distance.length; i++) {
+    if (Math.abs(distance[i] ?? reach) < reach) {
+      capacity++;
+    }
+  }
+  const indices = new Int32Array(capacity);
+  const sparseLight = new Float32Array(capacity);
+  const sparseDark = new Float32Array(capacity);
+  let cursor = 0;
+  for (let i = 0; i < distance.length; i++) {
+    const depth = Math.abs(distance[i] ?? reach);
+    if (depth >= reach) {
+      continue;
+    }
+    const phi = Math.atan2(Math.floor(i / size) + 0.5 - center, (i % size) + 0.5 - center);
+    let light = 0;
+    let dark = 0;
+    for (const spec of specs) {
+      const covered = spec.band(depth);
+      if (covered <= 0) {
+        continue;
+      }
+      const highlight = covered * Math.max(0, (Math.cos(phi - spec.angle) - spec.cosSpread) / (1 - spec.cosSpread));
+      let accumulated = spec.dark ? dark : light;
+      for (let remaining = spec.opacity; remaining > 0; remaining--) {
+        accumulated = Math.min(1, accumulated + Math.min(1, remaining) * highlight);
+      }
+      if (spec.dark) {
+        dark = Math.fround(accumulated);
+      } else {
+        light = Math.fround(accumulated);
       }
     }
-  }
-  let count = 0;
-  for (let i = 0; i < light.length; i++) {
-    if ((light[i] ?? 0) > 0 || (dark[i] ?? 0) > 0) {
-      count++;
-    }
-  }
-  const indices = new Int32Array(count);
-  const sparseLight = new Float32Array(count);
-  const sparseDark = new Float32Array(count);
-  let cursor = 0;
-  for (let i = 0; i < light.length; i++) {
-    const l = light[i] ?? 0;
-    const d = dark[i] ?? 0;
-    if (l > 0 || d > 0) {
+    if (light > 0 || dark > 0) {
       indices[cursor] = i;
-      sparseLight[cursor] = l;
-      sparseDark[cursor] = d;
+      sparseLight[cursor] = light;
+      sparseDark[cursor] = dark;
       cursor++;
     }
   }
-  const entry: ChicletAccumulators = { indices, light: sparseLight, dark: sparseDark };
-  rememberEnclosure(ChicletCache, key, entry);
+  const entry: ChicletAccumulators = {
+    indices: indices.subarray(0, cursor),
+    light: sparseLight.subarray(0, cursor),
+    dark: sparseDark.subarray(0, cursor),
+  };
+  cache.set(clear, entry);
+  ChicletCache.set(mask, cache);
   return entry;
 }
 
@@ -1374,11 +1743,11 @@ interface SquircleKeep {
   readonly keep: Float32Array;
 }
 
-const SquircleKeepCache = new Map<number, SquircleKeep>();
+const SquircleKeepCache = new WeakMap<Float32Array, SquircleKeep>();
 
 /** The squircle mask multiplied by the inverse 1.2px edge feather, stored sparsely for pixels where keep < 1. */
 function getSquircleKeep(size: number, mask: Float32Array): SquircleKeep {
-  const known = SquircleKeepCache.get(size);
+  const known = SquircleKeepCache.get(mask);
   if (known) {
     return known;
   }
@@ -1405,7 +1774,7 @@ function getSquircleKeep(size: number, mask: Float32Array): SquircleKeep {
     }
   }
   const entry: SquircleKeep = { indices, keep };
-  rememberEnclosure(SquircleKeepCache, size, entry);
+  SquircleKeepCache.set(mask, entry);
   return entry;
 }
 

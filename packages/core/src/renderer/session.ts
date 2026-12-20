@@ -35,17 +35,64 @@ export interface RendererSession {
     resolved: ResolvedRecipe,
     target?: TargetName,
   ) => Effect.Effect<AppleIconBundle, RenderError>;
+  /** Release cached PNGs. In-flight callers still receive their results. */
+  readonly clearCache?: () => void;
   readonly getInfo: () => RendererInfo;
   /** The engine that draws and encodes this session's renders; packagers reuse it. */
   readonly engine: ImageEngine;
 }
 
+// Leave room for several high-entropy 1024px masters shared across targets
+// in either host. This limits retained PNG bytes, with no up-front allocation.
+const DefaultCacheBytes = 24 * 1024 * 1024;
+const MaxCacheEntries = 128;
 const MinSize = 16;
 const MaxSize = 4096;
 
 /** Bind one renderer to an image engine and share identical in-flight and completed renders within this session. */
-export function createRendererSession(engine: ImageEngine, renderer: IconRenderer = DefaultRenderer): RendererSession {
-  const cache = new Map<string, Promise<Uint8Array>>();
+export function createRendererSession(
+  engine: ImageEngine,
+  renderer: IconRenderer = DefaultRenderer,
+  { maxCacheBytes = DefaultCacheBytes }: { readonly maxCacheBytes?: number } = {},
+): RendererSession {
+  if (!Number.isSafeInteger(maxCacheBytes) || maxCacheBytes < 0) {
+    throw new RangeError('maxCacheBytes must be a non-negative safe integer');
+  }
+  const inflight = new Map<string, Promise<Uint8Array>>();
+  const cache = new Map<string, Uint8Array>();
+  let bytes = 0;
+
+  function clearCache() {
+    cache.clear();
+    inflight.clear();
+    bytes = 0;
+  }
+
+  function render(variant: RenderVariant) {
+    const key = variant.variantKey;
+    const pending = renderCheckedPng(renderer, variant.recipe, variant, engine)
+      .then((png) => {
+        if (inflight.get(key) === pending && png.buffer.byteLength <= maxCacheBytes) {
+          cache.set(key, png);
+          bytes += png.buffer.byteLength;
+          for (const [oldest, value] of cache) {
+            if (bytes <= maxCacheBytes && cache.size <= MaxCacheEntries) {
+              break;
+            }
+            cache.delete(oldest);
+            bytes -= value.buffer.byteLength;
+          }
+        }
+        return png;
+      })
+      .finally(() => {
+        if (inflight.get(key) === pending) {
+          inflight.delete(key);
+        }
+      });
+    inflight.set(key, pending);
+    return pending;
+  }
 
   const renderVariant = Effect.fn('renderVariant')(function* (variant: RenderVariant) {
     if (!Number.isInteger(variant.size) || variant.size < MinSize || variant.size > MaxSize) {
@@ -56,34 +103,35 @@ export function createRendererSession(engine: ImageEngine, renderer: IconRendere
         }),
       );
     }
-    const known = cache.get(variant.variantKey);
-    const pending = known ?? renderCheckedPng(renderer, variant.recipe, variant, engine);
-    if (!known) {
-      cache.set(variant.variantKey, pending);
+    const key = variant.variantKey;
+    const known = cache.get(key);
+    if (known) {
+      cache.delete(key);
+      cache.set(key, known);
     }
-    const png = yield* Effect.tryPromise({
-      try: () => pending,
-      catch: (cause) => {
-        if (cache.get(variant.variantKey) === pending) {
-          cache.delete(variant.variantKey);
-        }
-        return new RenderError({
-          code: 'renderer_error',
-          message: `Could not render ${variant.size}px ${variant.mode}: ${getMessage(cause)}`,
-        });
-      },
-    });
+    const active = inflight.get(key);
+    const png =
+      known ??
+      (yield* Effect.tryPromise({
+        try: () => active ?? render(variant),
+        catch: (cause) =>
+          new RenderError({
+            code: 'renderer_error',
+            message: `Could not render ${variant.size}px ${variant.mode}: ${getMessage(cause)}`,
+          }),
+      }));
     return {
       variantKey: variant.variantKey,
       size: variant.size,
       png,
-      cached: known !== undefined,
+      cached: known !== undefined || active !== undefined,
       warnings: variant.warnings,
     };
   });
 
   return {
     renderVariant,
+    clearCache,
     exportAppleIcon: (resolved, target) => exportAppleIcon(engine, resolved, target),
     getInfo: () => ({ ...renderer.info }),
     engine,

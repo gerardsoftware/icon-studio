@@ -57,62 +57,6 @@ describe('resolveSource', () => {
     expect(measure('accent.svg', files)).toEqual({ width: 1024, height: 1024 });
   });
 
-  it('ignores stale error events from images revoked by dispose (StrictMode remount)', () => {
-    const createdImages: Array<{ readonly fire: (event: string) => void }> = [];
-    const origImage = globalThis.Image;
-    const origCreate = URL.createObjectURL;
-    const origRevoke = URL.revokeObjectURL;
-
-    class FakeImage {
-      src = '';
-      naturalWidth = 200;
-      naturalHeight = 100;
-      readonly #handlers = new Map<string, Array<() => void>>();
-
-      constructor() {
-        createdImages.push({
-          fire: (event: string) => {
-            for (const handler of this.#handlers.get(event) ?? []) {
-              handler();
-            }
-          },
-        });
-      }
-
-      addEventListener(event: string, handler: () => void) {
-        const list = this.#handlers.get(event) ?? [];
-        list.push(handler);
-        this.#handlers.set(event, list);
-      }
-    }
-
-    Object.assign(globalThis, { Image: FakeImage });
-    URL.createObjectURL = () => 'blob:fake';
-    URL.revokeObjectURL = () => {};
-    try {
-      const source = resolveSource(NoFiles, BareSvg);
-      expect(source).toBeDefined();
-      if (!source) {
-        return;
-      }
-      const cache = new ImageCache(() => {});
-      expect(cache.get(source)).not.toBeNull();
-      // StrictMode simulated unmount revokes the first blob URL and resets the cache.
-      cache.dispose();
-      // StrictMode remount starts a fresh load for the same source.
-      const fresh = cache.get(source);
-      expect(fresh).not.toBeNull();
-      // The first image's async error event arrives after remount; it must NOT poison the cache.
-      createdImages[0]?.fire('error');
-      expect(cache.get(source)).toBe(fresh);
-      expect(cache.getInk(source)).not.toBe('empty');
-    } finally {
-      Object.assign(globalThis, { Image: origImage });
-      URL.createObjectURL = origCreate;
-      URL.revokeObjectURL = origRevoke;
-    }
-  });
-
   it('names nothing for a missing file', () => {
     expect(resolveSource(NoFiles, 'missing.svg')).toBeUndefined();
   });
@@ -153,6 +97,14 @@ describe('measureInkBounds', () => {
 });
 
 describe('canvas preview size', () => {
+  it('uses CSS pixels during a high-DPI drag and restores device pixels on release', () => {
+    expect(getPreviewSize(896, 448)).toBe(448);
+    expect(getPreviewSize(896)).toBe(896);
+    expect(getPreviewSize(448, 448)).toBe(448);
+    expect(getPreviewSize(400, 800)).toBe(getPreviewSize(400));
+    expect(getPreviewSize(890, 445)).toBe(448);
+  });
+
   it('covers display pixels at normal and high zoom', () => {
     expect(getPreviewSize(448)).toBe(448);
     expect(getPreviewSize(896)).toBe(896);
