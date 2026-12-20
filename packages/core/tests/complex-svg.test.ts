@@ -406,6 +406,36 @@ it('transfers named results in linear RGB by default and keeps empty tables unch
   expect(pixel(25)[3]).toBe(0);
 });
 
+it.each([
+  ['operator="dilate" radius="2"', 8, 3],
+  ['radius="2, 1"', 12, 6],
+  ['operator="erode" radius="1 2"', 11, 7],
+  ['operator="dilate"', 10, 5],
+  ['radius="0 2"', 10, 5],
+  ['radius="-1"', 10, 5],
+] as const)('applies SVG morphology to each axis (%s)', async (attrs, left, top) => {
+  const pixel = await render(`<filter id="fx" filterUnits="userSpaceOnUse">
+    <feMorphology ${attrs}/>
+    </filter><rect x="10" y="5" width="20" height="10" fill="red" filter="url(#fx)"/>`);
+  expect(pixel(left, top)).toEqual([255, 0, 0, 255]);
+  expect(pixel(left - 1)[3]).toBe(0);
+  expect(pixel(20, top - 1)[3]).toBe(0);
+  expect(pixel(39 - left, 19 - top)).toEqual([255, 0, 0, 255]);
+  expect(pixel(40 - left)[3]).toBe(0);
+  expect(pixel(20, 20 - top)[3]).toBe(0);
+});
+
+it('dilates a named alpha silhouette in object-relative units and clips the result', async () => {
+  const pixel = await render(`<filter id="fx" primitiveUnits="objectBoundingBox" filterUnits="userSpaceOnUse">
+    <feMorphology in="SourceAlpha" operator="dilate" radius=".1" x="0" width="1.1" result="expanded"/>
+    <feFlood flood-color="blue"/><feComposite in2="expanded" operator="in"/>
+    </filter><rect x="10" y="5" width="20" height="10" filter="url(#fx)"/>`);
+  expect(pixel(9)[3]).toBe(0);
+  expect(pixel(31, 4)).toEqual([0, 0, 255, 255]);
+  expect(pixel(32)[3]).toBe(0);
+  expect(pixel(20, 3)[3]).toBe(0);
+});
+
 it('uses the filter origin when a flood specifies only width and height', async () => {
   const pixel = await render(`<filter id="fx" filterUnits="userSpaceOnUse" x="5" y="2" width="30" height="18">
     <feFlood width="10" height="10" flood-color="blue"/>

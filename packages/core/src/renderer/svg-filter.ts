@@ -245,6 +245,13 @@ export function createFilter(
       }
       case 'feOffset':
         return keep(factory.MakeOffset(length(a.dx), length(a.dy), source));
+      case 'feMorphology': {
+        const [x = 0, y = x] = numbers(a.radius);
+        if (x <= 0 || y <= 0) {
+          return source;
+        }
+        return keep(a.operator === 'dilate' ? factory.MakeDilate(x, y, source) : factory.MakeErode(x, y, source));
+      }
       case 'feGaussianBlur':
       case 'feDropShadow': {
         const [x = 0, y = x] = numbers(a.stdDeviation ?? (name === 'feDropShadow' ? '2' : '0'));
