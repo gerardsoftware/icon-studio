@@ -266,6 +266,35 @@ it.each([
   expect(actual.data.findIndex((value, i) => value !== expected.data[i])).toBe(-1);
 });
 
+it.each([
+  ['scale(2)', 'M0 5H20', 'M0 10H40', '4 4', '0'],
+  ['scale(2)', 'M0 5H20', 'M0 10H40', '4 2 3', '-2'],
+  ['scale(2 4)', 'M2 0V4H18', 'M4 0V16H36', '4 4', '2'],
+])('keeps non-scaling dash lengths and phase fixed under %s on %s', async (transform, local, world, dash, offset) => {
+  const stroke = `stroke="blue" fill="none" stroke-width="2" stroke-dasharray="${dash}" stroke-dashoffset="${offset}"`;
+  const draw = (path: string) =>
+    rasterizeComplexSvg(`<svg viewBox="0 0 40 20"><path ${path} ${stroke}/></svg>`, 40, 20);
+  const actual = await draw(`d="${local}" transform="${transform}" vector-effect="non-scaling-stroke"`);
+  const expected = await draw(`d="${world}"`);
+  expect(expected.data.some((v) => v > 0)).toBe(true);
+  expect(actual.data).toEqual(expected.data);
+});
+
+it('keeps gradients and patterns aligned when stroking a transformed path in device space', async () => {
+  const pixel = await render(`<linearGradient id="g" gradientUnits="userSpaceOnUse" x2="20">
+    <stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+    <pattern id="p" patternUnits="userSpaceOnUse" width="10" height="10">
+      <rect width="5" height="10" fill="red"/></pattern>
+    <g transform="scale(2)" stroke-width="4">
+      <path d="M0 2H20" stroke="url(#g)" vector-effect="non-scaling-stroke"/>
+      <path d="M0 7H20" stroke="url(#p)" vector-effect="non-scaling-stroke"/>
+    </g>`);
+  expect(pixel(19, 4)[0]).toBeGreaterThan(120);
+  expect(pixel(19, 4)[2]).toBeGreaterThan(120);
+  expect(pixel(7, 14)).toEqual([255, 0, 0, 255]);
+  expect(pixel(12, 14)[3]).toBe(0);
+});
+
 it('applies dashed stylesheet strokes under transformed clip paths', async () => {
   const pixel = await render(`<style>.line { stroke: blue; stroke-width: 4; stroke-dasharray: 5 5 }</style>
     <clipPath id="crop" transform="translate(10 0)"><rect width="30" height="20"/></clipPath>
@@ -517,6 +546,29 @@ it('skips descriptions in filters and merge nodes without changing the prior res
   expect(pixel(5)).toEqual([255, 0, 0, 255]);
   expect(pixel(13)[3]).toBe(0);
   expect(pixel(14)).toEqual([255, 0, 0, 255]);
+});
+
+it.each([
+  ['', '', 'R', 'G', 6],
+  ['color-interpolation-filters="sRGB"', '', 'R', 'G', 0],
+  ['color-interpolation-filters="sRGB"', 'color-interpolation-filters="linearRGB"', 'B', 'G', 6],
+] as const)('uses the selected displacement map color space (%s %s)', async (filter, map, x, y, shift) => {
+  const pixel = await render(`<filter id="fx" filterUnits="userSpaceOnUse" ${filter}>
+    <feFlood flood-color="#808080" result="map"/>
+    <feDisplacementMap in="SourceGraphic" in2="map" scale="20" xChannelSelector="${x}" yChannelSelector="${y}" ${map}/>
+    </filter><rect x="5" y="3" width="8" height="6" fill="#4080c0" filter="url(#fx)"/>`);
+  expect(pixel(6 + shift, 4 + shift)).toEqual([64, 128, 192, 255]);
+  expect(pixel(3 + shift, 4 + shift)[3]).toBe(0);
+  expect(pixel(6 + shift, 1 + shift)[3]).toBe(0);
+});
+
+it('leaves displacement alpha unchanged when the other axis uses linear RGB', async () => {
+  const pixel = await render(`<filter id="fx" filterUnits="userSpaceOnUse">
+    <feFlood flood-color="#808080" flood-opacity=".5" result="map"/>
+    <feDisplacementMap in="SourceGraphic" in2="map" scale="20" yChannelSelector="G"/>
+    </filter><rect x="5" y="3" width="4" height="4" fill="red" filter="url(#fx)"/>`);
+  expect(pixel(7, 11)).toEqual([255, 0, 0, 255]);
+  expect(pixel(7, 5)[3]).toBe(0);
 });
 
 function blurBoundary(filter = '', primitive = '') {

@@ -346,7 +346,13 @@ export function resolvePaint(resolve: Resolve, value: string): ResolvedPaint {
   return { name: node.name, attrs, content };
 }
 
-export function gradient(ck: CanvasKit, { name, attrs, content }: ResolvedPaint, box: Box, size: Size) {
+export function gradient(
+  ck: CanvasKit,
+  { name, attrs, content }: ResolvedPaint,
+  box: Box,
+  size: Size,
+  device?: Array<number>,
+) {
   const colors = [];
   const positions: Array<number> = [];
   for (const stop of content.children) {
@@ -366,9 +372,10 @@ export function gradient(ck: CanvasKit, { name, attrs, content }: ResolvedPaint,
   const w = user ? size.width : 1,
     h = user ? size.height : 1;
   const matrix = transform(ck, attrs.gradientTransform);
-  const local = user
+  const placement = user
     ? matrix
     : ck.Matrix.multiply(ck.Matrix.translated(box.x, box.y), ck.Matrix.scaled(box.width, box.height), matrix);
+  const local = device ? ck.Matrix.multiply(device, placement) : placement;
   const mode =
     attrs.spreadMethod === 'repeat'
       ? ck.TileMode.Repeat

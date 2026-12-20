@@ -91,7 +91,7 @@ function drawDocument(ck: CanvasKit, target: Canvas, svg: string, viewport: Size
   draw(target, root, viewport, {});
 
   // Record one vector tile. Skia scales and repeats it at the final paint resolution.
-  function pattern({ attrs: a, content }: ResolvedPaint, box: Box, size: Size, keep: Keep) {
+  function pattern({ attrs: a, content }: ResolvedPaint, box: Box, size: Size, keep: Keep, device?: Array<number>) {
     const user = a.patternUnits === 'userSpaceOnUse';
     const x = user ? length(a.x, size.width) : box.x + length(a.x) * box.width;
     const y = user ? length(a.y, size.height) : box.y + length(a.y) * box.height;
@@ -117,7 +117,8 @@ function drawDocument(ck: CanvasKit, target: Canvas, svg: string, viewport: Size
     draw(canvas, content, size, ancestorStyle(content), false, {});
     const picture = keep(recorder.finishRecordingAsPicture());
     const matrix = ck.Matrix.multiply(transform(ck, a.patternTransform), ck.Matrix.translated(x, y));
-    return picture.makeShader(ck.TileMode.Repeat, ck.TileMode.Repeat, ck.FilterMode.Linear, matrix, tile);
+    const local = device ? ck.Matrix.multiply(device, matrix) : matrix;
+    return picture.makeShader(ck.TileMode.Repeat, ck.TileMode.Repeat, ck.FilterMode.Linear, local, tile);
   }
 
   function draw(
@@ -266,9 +267,11 @@ function drawDocument(ck: CanvasKit, target: Canvas, svg: string, viewport: Size
             size,
             style,
             clipping,
-            (value) => {
+            (value, device) => {
               const paint = resolvePaint(resolve, value);
-              return paint.name === 'pattern' ? pattern(paint, bounds, size, keep) : gradient(ck, paint, bounds, size);
+              return paint.name === 'pattern'
+                ? pattern(paint, bounds, size, keep, device)
+                : gradient(ck, paint, bounds, size, device);
             },
             keep,
             a['vector-effect'],
@@ -420,7 +423,7 @@ function paintPath(
   size: Size,
   a: Attributes,
   clipping: boolean,
-  shader: (value: string) => Shader | undefined,
+  shader: (value: string, device?: Array<number>) => Shader | undefined,
   keep: Keep,
   vectorEffect?: string,
 ) {
@@ -436,9 +439,10 @@ function paintPath(
     }
     const paint = keep(new ck.Paint());
     paint.setAntiAlias(true);
+    const device = stroke && vectorEffect === 'non-scaling-stroke' ? canvas.getTotalMatrix() : undefined;
     const opacity = clipping ? 1 : length(a[`${type}-opacity`], 1, 1);
     if (value.startsWith('url(')) {
-      const fill = shader(value);
+      const fill = shader(value, device);
       if (!fill) {
         continue;
       }
@@ -453,9 +457,8 @@ function paintPath(
       if (width <= 0) {
         continue;
       }
-      const [sx = 1, , , sy = 0] = canvas.getTotalMatrix();
       paint.setStyle(ck.PaintStyle.Stroke);
-      paint.setStrokeWidth(vectorEffect === 'non-scaling-stroke' ? width / Math.hypot(sx, sy) : width);
+      paint.setStrokeWidth(width);
       paint.setStrokeCap(
         a['stroke-linecap'] === 'round'
           ? ck.StrokeCap.Round
@@ -489,6 +492,20 @@ function paintPath(
         }
       }
     }
-    canvas.drawPath(path, paint);
+    if (device) {
+      // Measure width, dashes and phase along the transformed path. A single
+      // scale factor cannot compensate for unequal X and Y scales or skew.
+      const inverse = ck.Matrix.invert(device);
+      if (!inverse) {
+        continue;
+      }
+      const transformed = keep(new ck.PathBuilder(path).transform(device).detachAndDelete());
+      canvas.save();
+      canvas.concat(inverse);
+      canvas.drawPath(transformed, paint);
+      canvas.restore();
+    } else {
+      canvas.drawPath(path, paint);
+    }
   }
 }

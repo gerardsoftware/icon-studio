@@ -188,6 +188,10 @@ export function createFilter(
     return keep(cropped);
   }
 
+  function toLinearRGB(image: ImageFilter | null) {
+    return keep(factory.MakeColorFilter(keep(ck.ColorFilter.MakeSRGBToLinearGamma()), image));
+  }
+
   function toSRGB(image: ImageFilter) {
     return keep(factory.MakeColorFilter(keep(ck.ColorFilter.MakeLinearToSRGBGamma()), image));
   }
@@ -265,15 +269,13 @@ export function createFilter(
               return ck.ColorChannel.Alpha;
           }
         };
-        return keep(
-          factory.MakeDisplacementMap(
-            channel(a.xChannelSelector),
-            channel(a.yChannelSelector),
-            length(a.scale),
-            input(a.in2),
-            source,
-          ),
-        );
+        const x = channel(a.xChannelSelector);
+        const y = channel(a.yChannelSelector);
+        const map = input(a.in2);
+        // Only the displacement channels use the filter color space, never the artwork.
+        const rgb = x !== ck.ColorChannel.Alpha || y !== ck.ColorChannel.Alpha;
+        const displacement = rgb && usesLinearRGB(node) ? toLinearRGB(map) : map;
+        return keep(factory.MakeDisplacementMap(x, y, length(a.scale), displacement, source));
       }
       case 'feOffset':
         return keep(factory.MakeOffset(length(a.dx), length(a.dy), source));
@@ -292,9 +294,7 @@ export function createFilter(
             return source;
           }
           const linear = a.in !== 'SourceAlpha' && usesLinearRGB(node);
-          const image = linear
-            ? keep(factory.MakeColorFilter(keep(ck.ColorFilter.MakeSRGBToLinearGamma()), source))
-            : source;
+          const image = linear ? toLinearRGB(source) : source;
           const mode = a.edgeMode === 'duplicate' ? ck.TileMode.Clamp : ck.TileMode.Decal;
           const blurred = keep(factory.MakeBlur(x, y, mode, image));
           return linear ? toSRGB(blurred) : blurred;
