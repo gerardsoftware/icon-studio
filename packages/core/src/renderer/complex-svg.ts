@@ -72,6 +72,20 @@ interface Traversal {
   output: Size;
 }
 
+// Paint servers and stencils inherit from their definition, independently of the referencing shape.
+function ancestorStyle(node: Drawing) {
+  const inherited: Attributes = {};
+  for (let parent = node.parent; parent; parent = parent.parent) {
+    for (const key of Inherited) {
+      const value = parent.attrs[key];
+      if (value !== undefined && value !== 'inherit') {
+        inherited[key] ??= value;
+      }
+    }
+  }
+  return inherited;
+}
+
 function drawDocument(ck: CanvasKit, target: Canvas, svg: string, viewport: Size, walk: Traversal) {
   const { root, resolve } = parseDrawing(svg);
   draw(target, root, viewport, {});
@@ -100,16 +114,7 @@ function drawDocument(ck: CanvasKit, target: Canvas, svg: string, viewport: Size
       canvas.scale(box.width, box.height);
       size = { width: 1, height: 1 };
     }
-    // References can override tile geometry. The artwork keeps its own styles and ancestry.
-    const inherited: Attributes = {};
-    for (let parent = content.parent; parent; parent = parent.parent) {
-      for (const key of Inherited) {
-        if (parent.attrs[key] !== 'inherit') {
-          inherited[key] ??= parent.attrs[key];
-        }
-      }
-    }
-    draw(canvas, content, size, inherited, false, {});
+    draw(canvas, content, size, ancestorStyle(content), false, {});
     const picture = keep(recorder.finishRecordingAsPicture());
     const matrix = ck.Matrix.multiply(transform(ck, a.patternTransform), ck.Matrix.translated(x, y));
     return picture.makeShader(ck.TileMode.Repeat, ck.TileMode.Repeat, ck.FilterMode.Linear, matrix, tile);
@@ -306,7 +311,8 @@ function drawDocument(ck: CanvasKit, target: Canvas, svg: string, viewport: Size
           canvas.translate(bounds.x, bounds.y);
           canvas.scale(bounds.width, bounds.height);
         }
-        draw(canvas, stencil, normalized ? { width: 1, height: 1 } : size, {}, stencil === clip, {});
+        const stencilSize = normalized ? { width: 1, height: 1 } : size;
+        draw(canvas, stencil, stencilSize, ancestorStyle(stencil), stencil === clip, {});
         canvas.restore();
       }
     } finally {

@@ -9,6 +9,40 @@ async function render(body: string) {
   return (x: number, y = 10) => Array.from(data.subarray((40 * y + x) * 4, (40 * y + x) * 4 + 4));
 }
 
+it('inherits the root fill in a luminance mask independently of the masked shape', async () => {
+  const { data } = await rasterizeComplexSvg(
+    `<svg viewBox="0 0 40 20" fill="white">
+      <defs><mask id="m"><rect width="40" height="20"/></mask></defs>
+      <rect width="40" height="20" fill="red" mask="url(#m)"/>
+    </svg>`,
+    40,
+    20,
+  );
+  expect(Array.from(data.subarray(0, 4))).toEqual([255, 0, 0, 255]);
+});
+
+it('uses the nearest inherited mask paint and respects child overrides', async () => {
+  const pixel = await render(`<style>.palette { color: white; fill: currentColor }</style>
+    <g color="black" fill="black"><defs class="palette">
+      <mask id="m" fill="inherit">
+        <rect width="40" height="20"/>
+        <rect x="20" width="20" height="20" fill="black"/>
+      </mask>
+    </defs></g>
+    <rect width="40" height="20" color="black" fill="blue" mask="url(#m)"/>`);
+  expect(pixel(10)).toEqual([0, 0, 255, 255]);
+  expect(pixel(30)[3]).toBe(0);
+});
+
+it('inherits the clip rule from the definition ancestors', async () => {
+  const pixel = await render(`<defs clip-rule="evenodd"><clipPath id="clip">
+    <path d="M0 0H40V20H0Z M10 5H30V15H10Z"/>
+    </clipPath></defs>
+    <rect width="40" height="20" fill="red" clip-path="url(#clip)"/>`);
+  expect(pixel(5)).toEqual([255, 0, 0, 255]);
+  expect(pixel(20)[3]).toBe(0);
+});
+
 it('clips nested viewports and applies a luminance mask to the whole use instance', async () => {
   const pixel = await render(`
     <defs><rect id="tile" x="-10" width="40" height="20"/></defs>
