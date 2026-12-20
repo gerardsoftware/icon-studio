@@ -105,3 +105,19 @@ it('clips filtered groups and use instances relative to their artwork without cl
     expect(pixel(28, y)).toEqual([0, 0, 255, 255]);
   }
 });
+
+it('scales filter primitives by the artwork bounds independently of the filter region', async () => {
+  const artwork = '<g filter="url(#fx)"><use href="#tile" x="10" y="10"/></g>';
+  const svg = (units: string, offset: string, blur: string) => `<svg viewBox="0 0 160 100">
+    <filter id="fx" filterUnits="userSpaceOnUse" x="0" y="0" width="160" height="100" primitiveUnits="${units}">
+      <feOffset ${offset}/><feGaussianBlur stdDeviation="${blur}"/>
+      <feDropShadow ${offset} stdDeviation="${blur}" flood-color="blue"/>
+    </filter>
+    <defs><rect id="tile" width="100" height="50" fill="red"/></defs>
+    ${artwork}
+  </svg>`;
+  const relative = await rasterizeComplexSvg(svg('objectBoundingBox', 'dx=".1" dy=".2"', '.04'), 160, 100);
+  const absolute = await rasterizeComplexSvg(svg('userSpaceOnUse', 'dx="10" dy="10"', '4 2'), 160, 100);
+  expect(relative.data[(40 * 160 + 40) * 4 + 3]).toBe(255);
+  expect(relative.data.findIndex((value, index) => value !== absolute.data[index])).toBe(-1);
+});

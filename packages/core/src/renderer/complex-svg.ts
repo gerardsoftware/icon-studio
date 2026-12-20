@@ -185,9 +185,10 @@ function drawDocument(ck: CanvasKit, target: Canvas, svg: string, viewport: Size
       const clip = a['clip-path'] && a['clip-path'] !== 'none' ? resolve(a['clip-path'], 'clipPath') : undefined;
       const mask = a.mask && a.mask !== 'none' ? resolve(a.mask, 'mask') : undefined;
       const filter = a.filter && a.filter !== 'none' ? resolve(a.filter, 'filter') : undefined;
-      const deferredFilter = !path && filter?.attrs.filterUnits !== 'userSpaceOnUse' ? filter : undefined;
+      const relative = filter?.attrs.primitiveUnits === 'objectBoundingBox';
+      const deferFilter = !path && filter && (relative || filter.attrs.filterUnits !== 'userSpaceOnUse');
       const blend = a['mix-blend-mode'] ?? 'normal';
-      if (mask || clip || deferredFilter || a.opacity || blend !== 'normal' || a.isolation === 'isolate') {
+      if (mask || clip || a.opacity || blend !== 'normal' || a.isolation === 'isolate') {
         const paint = keep(new ck.Paint());
         paint.setAlphaf(length(a.opacity, 1, 1));
         const mode = new Map([
@@ -216,48 +217,65 @@ function drawDocument(ck: CanvasKit, target: Canvas, svg: string, viewport: Size
         canvas.saveLayer(paint);
       }
       const beforeFilter = canvas.getSaveCount();
-      if (filter) {
+      function beginFilter(definition: Drawing) {
         const paint = keep(new ck.Paint());
         paint.setImageFilter(
-          createFilter(ck, filter, keep, walk.output, size, (backdrop, href) => {
+          createFilter(ck, definition, keep, walk.output, size, (backdrop, href) => {
             draw(backdrop, resolve(href), size, {});
           }),
         );
         canvas.save();
-        if (!deferredFilter) {
-          clipRegion(ck, canvas, filter, size, bounds);
+        clipRegion(ck, canvas, definition, size, bounds);
+        // Skia interprets distances in the matrix active at saveLayer. Keep the
+        // source geometry in user space and scale only the filter primitives.
+        if (relative) {
+          canvas.scale(bounds.width, bounds.height);
         }
         canvas.saveLayer(paint);
+        if (relative) {
+          canvas.scale(1 / bounds.width, 1 / bounds.height);
+        }
+      }
+      if (filter && !deferFilter) {
+        if (relative && (!bounds.width || !bounds.height)) {
+          return;
+        }
+        beginFilter(filter);
       }
       // Object-relative masks and filters need the combined geometry in this group's own coordinates.
       // Collect paths during traversal rather than expanding use references a second time.
       const needsBounds =
-        deferredFilter ||
+        deferFilter ||
         clip?.attrs.clipPathUnits === 'objectBoundingBox' ||
         (mask && (mask.attrs.maskContentUnits === 'objectBoundingBox' || mask.attrs.maskUnits !== 'userSpaceOnUse'));
       const inverse = !path && needsBounds ? ck.Matrix.invert(canvas.getTotalMatrix()) : null;
       const outline = inverse ? keep(new ck.PathBuilder()) : undefined;
+      // Record filtered groups once so their bounds are known before saveLayer.
+      const recorder = deferFilter && inverse ? keep(new ck.PictureRecorder()) : undefined;
+      const source = recorder ? recorder.beginRecording(Array.from(canvas.getDeviceClipBounds())) : canvas;
+      if (recorder) {
+        source.concat(canvas.getTotalMatrix());
+      }
       const collect =
         outline && inverse
           ? (part: Path) => {
-              outline.addPath(part, ck.Matrix.multiply(inverse, canvas.getTotalMatrix()));
-              measure?.(part);
+              outline.addPath(part, ck.Matrix.multiply(inverse, source.getTotalMatrix()));
             }
           : measure;
-      canvas.save();
+      source.save();
       if (isContainer) {
         for (const child of node.children) {
-          draw(canvas, child, size, style, clipping, undefined, collect);
+          draw(source, child, size, style, clipping, undefined, collect);
         }
       } else if (name === 'use') {
-        canvas.translate(length(a.x, size.width), length(a.y, size.height));
-        draw(canvas, resolve(a.href ?? a['xlink:href']), size, style, clipping, a, collect);
+        source.translate(length(a.x, size.width), length(a.y, size.height));
+        draw(source, resolve(a.href ?? a['xlink:href']), size, style, clipping, a, collect);
       } else if (style.visibility !== 'hidden' && style.visibility !== 'collapse') {
         if (path) {
           measure?.(path);
           paintPath(
             ck,
-            canvas,
+            source,
             path,
             size,
             style,
@@ -270,23 +288,28 @@ function drawDocument(ck: CanvasKit, target: Canvas, svg: string, viewport: Size
             a['vector-effect'],
           );
         } else {
-          const rect = drawImage(ck, canvas, a, size, walk, keep);
+          const rect = drawImage(ck, source, a, size, walk, keep);
           if (rect && collect) {
             collect(keep(new ck.PathBuilder().addRect(rect).detachAndDelete()));
           }
         }
       }
-      canvas.restoreToCount(beforeFilter);
+      source.restore();
       if (outline) {
-        bounds = pathBox(keep(outline.detach()));
+        const geometry = keep(outline.detach());
+        bounds = pathBox(geometry);
+        measure?.(geometry);
+        if (recorder && filter && inverse) {
+          const picture = keep(recorder.finishRecordingAsPicture());
+          if (!bounds.width || !bounds.height) {
+            return;
+          }
+          beginFilter(filter);
+          canvas.concat(inverse);
+          canvas.drawPicture(picture);
+        }
       }
-      if (deferredFilter) {
-        // The isolated layer now contains the filtered result and its geometry is known.
-        canvas.save();
-        clipRegion(ck, canvas, deferredFilter, size, bounds, ck.ClipOp.Difference);
-        canvas.clear(ck.TRANSPARENT);
-        canvas.restore();
-      }
+      canvas.restoreToCount(beforeFilter);
       // Composite the whole mask once, so overlapping children share coverage.
       for (const stencil of [clip, mask]) {
         if (!stencil) {
@@ -325,7 +348,7 @@ function pathBox(path: Path) {
   return { x, y, width: right - x, height: bottom - y };
 }
 
-function clipRegion(ck: CanvasKit, canvas: Canvas, node: Drawing, size: Size, bounds: Box, op = ck.ClipOp.Intersect) {
+function clipRegion(ck: CanvasKit, canvas: Canvas, node: Drawing, size: Size, bounds: Box) {
   const a = node.attrs;
   const user = (node.name === 'mask' ? a.maskUnits : a.filterUnits) === 'userSpaceOnUse';
   const { x, y, width, height } = user ? { x: 0, y: 0, ...size } : bounds;
@@ -338,7 +361,7 @@ function clipRegion(ck: CanvasKit, canvas: Canvas, node: Drawing, size: Size, bo
       length(a.width ?? '120%', user ? width : 1) * unitX,
       length(a.height ?? '120%', user ? height : 1) * unitY,
     ),
-    op,
+    ck.ClipOp.Intersect,
     true,
   );
 }
