@@ -188,10 +188,33 @@ export function createFilter(
     return keep(cropped);
   }
 
+  function toSRGB(image: ImageFilter) {
+    return keep(factory.MakeColorFilter(keep(ck.ColorFilter.MakeLinearToSRGBGamma()), image));
+  }
+
   function primitive(node: Drawing): ImageFilter | null {
     const { name, attrs: a, children } = node;
-    const source = name === 'feImage' || name === 'feFlood' || name === 'feMerge' ? null : input(a.in);
+    const generator = name === 'feImage' || name === 'feFlood' || name === 'feTurbulence';
+    const source = generator || name === 'feMerge' ? null : input(a.in);
     switch (name) {
+      case 'feTurbulence': {
+        const [x = 0, y = x] = numbers(a.baseFrequency);
+        if (x < 0 || y < 0) {
+          throw new Error('SVG turbulence frequencies must be nonnegative');
+        }
+        // Each octave halves the amplitude. Nine suffice for 8-bit channels.
+        const octaves = Math.min(9, Math.max(0, Math.trunc(length(a.numOctaves, 1, 1))));
+        const seed = Math.trunc(length(a.seed));
+        const tile = a.stitchTiles === 'stitch' ? primitiveRegion(a, region, size, relative) : undefined;
+        const width = tile ? Math.max(1, Math.round(tile.width / (relative?.width ?? 1))) : 0;
+        const height = tile ? Math.max(1, Math.round(tile.height / (relative?.height ?? 1))) : 0;
+        const shader =
+          a.type === 'fractalNoise'
+            ? ck.Shader.MakeFractalNoise(x, y, octaves, seed, width, height)
+            : ck.Shader.MakeTurbulence(x, y, octaves, seed, width, height);
+        const noise = keep(factory.MakeShader(keep(shader)));
+        return usesLinearRGB(node) ? toSRGB(noise) : noise;
+      }
       case 'feImage': {
         const href = (a.href ?? a['xlink:href'] ?? '').trim();
         // Local groups keep their original coordinate system. Embedded documents
@@ -265,9 +288,16 @@ export function createFilter(
       case 'feDropShadow': {
         const [x = 0, y = x] = numbers(a.stdDeviation ?? (name === 'feDropShadow' ? '2' : '0'));
         if (name === 'feGaussianBlur') {
-          return keep(
-            factory.MakeBlur(x, y, a.edgeMode === 'duplicate' ? ck.TileMode.Clamp : ck.TileMode.Decal, source),
-          );
+          if (x === 0 && y === 0) {
+            return source;
+          }
+          const linear = a.in !== 'SourceAlpha' && usesLinearRGB(node);
+          const image = linear
+            ? keep(factory.MakeColorFilter(keep(ck.ColorFilter.MakeSRGBToLinearGamma()), source))
+            : source;
+          const mode = a.edgeMode === 'duplicate' ? ck.TileMode.Clamp : ck.TileMode.Decal;
+          const blurred = keep(factory.MakeBlur(x, y, mode, image));
+          return linear ? toSRGB(blurred) : blurred;
         }
         return keep(factory.MakeDropShadow(length(a.dx, 1, 2), length(a.dy, 1, 2), x, y, flood(), source));
       }

@@ -519,6 +519,80 @@ it('skips descriptions in filters and merge nodes without changing the prior res
   expect(pixel(14)).toEqual([255, 0, 0, 255]);
 });
 
+function blurBoundary(filter = '', primitive = '') {
+  return render(`<filter id="fx" ${filter}>
+    <feGaussianBlur stdDeviation="2" ${primitive}/></filter>
+    <g filter="url(#fx)">
+      <rect width="20" height="20" fill="black"/>
+      <rect x="20" width="20" height="20" fill="white"/>
+    </g>`);
+}
+
+it('blurs a black and white boundary in the inherited or overridden filter color space', async () => {
+  const srgb = 'color-interpolation-filters="sRGB"';
+  const direct = await blurBoundary(srgb);
+  const linear = await blurBoundary();
+  const override = await blurBoundary(srgb, 'color-interpolation-filters="linearRGB"');
+  for (const x of [19, 20]) {
+    const value = (direct(x)[0] ?? 0) / 255;
+    expect(value).toBeGreaterThan(0.3);
+    expect(value).toBeLessThan(0.7);
+    const expected = 255 * (1.055 * value ** (1 / 2.4) - 0.055);
+    expect(Math.abs((linear(x)[0] ?? 0) - expected)).toBeLessThan(2);
+    expect(override(x)).toEqual(linear(x));
+    expect(linear(x)[3]).toBe(255);
+  }
+});
+
+it('keeps dark colors intact when the blur radius is zero', async () => {
+  const pixel = await render(`<filter id="fx"><feGaussianBlur stdDeviation="0"/></filter>
+    <rect width="40" height="20" fill="#041144" filter="url(#fx)"/>`);
+  expect(pixel(15)).toEqual([4, 17, 68, 255]);
+});
+
+it.each(['fractalNoise', 'turbulence'])('renders repeatable seeded %s independent of prior inputs', async (type) => {
+  async function noiseRow(seed: number, freq: string, octaves: number) {
+    const pixel = await render(`<filter id="fx">
+    <feFlood width="2" flood-color="red"/>
+    <feTurbulence type="${type}" baseFrequency="${freq}" seed="${seed}" numOctaves="${octaves}" result="noise"/>
+    <feOffset in="noise" dx="2"/>
+    </filter><rect width="40" height="20" filter="url(#fx)"/>`);
+    return Array.from({ length: 30 }, (_, x) => pixel(x + 5));
+  }
+  const pixels = await noiseRow(3, '.05', 2);
+  expect(new Set(pixels.map((p) => p[3])).size).toBeGreaterThan(5);
+  expect(await noiseRow(3.5, '.05 .05', 2)).toEqual(pixels);
+  expect(await noiseRow(4, '.05', 2)).not.toEqual(pixels);
+  expect(await noiseRow(3, '.05 .09', 2)).not.toEqual(pixels);
+  expect(await noiseRow(3, '.05', 1)).not.toEqual(pixels);
+});
+
+function noise(attrs: string) {
+  return render(`<filter id="fx"><feTurbulence ${attrs}/></filter>
+    <rect width="40" height="20" filter="url(#fx)"/>`);
+}
+
+it('stitches turbulence to the primitive subregion and clips the tile', async () => {
+  const tile = 'type="fractalNoise" x="0" y="0" width="20" height="20" stitchTiles="stitch"';
+  const adjusted = await noise(`${tile} baseFrequency=".054"`);
+  const exact = await noise(`${tile} baseFrequency=".05"`);
+  expect(adjusted(5)).toEqual(exact(5));
+  expect(adjusted(19)).toEqual(exact(19));
+  expect(adjusted(19)[3]).toBeGreaterThan(0);
+  expect(adjusted(20)[3]).toBe(0);
+});
+
+it('respects turbulence defaults and the filter color space', async () => {
+  expect((await noise(''))(10)).toEqual([0, 0, 0, 0]);
+  const gray = 'type="fractalNoise"';
+  const linear = (await noise(gray))(10);
+  const srgb = (await noise(`${gray} color-interpolation-filters="sRGB"`))(10);
+  expect(linear[3]).toBe(128);
+  expect(srgb[3]).toBe(128);
+  expect(linear[0]).toBeGreaterThan(184);
+  expect(srgb[0]).toBe(128);
+});
+
 it('merges named shadow filter inputs behind the source', async () => {
   const pixel = await render(`<filter id="shadow" filterUnits="userSpaceOnUse">
     <feGaussianBlur in="SourceAlpha" stdDeviation="1"/><feOffset dx="12" result="shift"/>
