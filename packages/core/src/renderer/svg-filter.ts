@@ -112,6 +112,17 @@ function colorMatrix(type = 'matrix', values?: string) {
   ];
 }
 
+// Filter primitives inherit color through the definition, independently of the painted shape.
+function currentColor(node: Drawing) {
+  for (let element: Drawing | undefined = node; element; element = element.parent) {
+    const value = element.attrs.color?.trim();
+    if (value && !/^(?:inherit|unset|currentcolor)$/i.test(value)) {
+      return value.toLowerCase() === 'initial' ? 'black' : value;
+    }
+  }
+  return 'black';
+}
+
 function usesLinearRGB(node: Drawing): boolean {
   const space = node.attrs['color-interpolation-filters'];
   if (space === 'sRGB' || space === 'linearRGB') {
@@ -313,7 +324,9 @@ export function createFilter(
         throw new Error(`Unsupported SVG filter <${name}>`);
     }
     function flood() {
-      return color(ck, a['flood-color'] ?? 'black', length(a['flood-opacity'], 1, 1));
+      const value = a['flood-color']?.trim() ?? 'black';
+      const paint = value.toLowerCase() === 'currentcolor' ? currentColor(node) : value;
+      return color(ck, paint, length(a['flood-opacity'], 1, 1));
     }
   }
   for (const child of filter.children) {

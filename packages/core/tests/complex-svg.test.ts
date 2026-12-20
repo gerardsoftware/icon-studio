@@ -146,6 +146,29 @@ it('resolves importance per property before specificity, source order and inline
   expect(pixel(35)).toEqual([255, 0, 0, 64]);
 });
 
+function drawDashes(array: string, shift: string) {
+  // The inner viewport has a normalized diagonal of 100 user units.
+  return rasterizeComplexSvg(
+    `<svg viewBox="0 0 300 60">
+    <svg x="10" y="10" width="280" height="40" viewBox="0 0 140 20">
+      <path d="M0 10H140" stroke="red" stroke-width="2" stroke-dasharray="${array}" stroke-dashoffset="${shift}"/>
+    </svg></svg>`,
+    300,
+    60,
+  );
+}
+
+it.each([
+  ['10% 10%', '0', '10 10', '0'],
+  ['10 10', '5%', '10 10', '5'],
+  ['10%, 5, 5%', '-5%', '10, 5, 5', '-5'],
+])('resolves dash lengths %s and offset %s in the nested viewport', async (dash, offset, lengths, phase) => {
+  const actual = await drawDashes(dash, offset);
+  const expected = await drawDashes(lengths, phase);
+  expect(expected.data.some((v) => v > 0)).toBe(true);
+  expect(actual.data.findIndex((value, i) => value !== expected.data[i])).toBe(-1);
+});
+
 it('applies dashed stylesheet strokes under transformed clip paths', async () => {
   const pixel = await render(`<style>.line { stroke: blue; stroke-width: 4; stroke-dasharray: 5 5 }</style>
     <clipPath id="crop" transform="translate(10 0)"><rect width="30" height="20"/></clipPath>
@@ -153,6 +176,22 @@ it('applies dashed stylesheet strokes under transformed clip paths', async () =>
   expect(pixel(2)[3]).toBe(0);
   expect(pixel(12)).toEqual([0, 0, 255, 255]);
   expect(pixel(17)[3]).toBe(0);
+});
+
+it('uses the flood primitive color before the filter color and keeps flood opacity', async () => {
+  const pixel = await render(`<filter id="fx" color="blue">
+    <feFlood color="red" flood-color="currentColor" flood-opacity=".5"/>
+    </filter><rect width="40" height="20" filter="url(#fx)"/>`);
+  expect(pixel(10)).toEqual([255, 0, 0, 128]);
+});
+
+it('inherits shadow color from the filter definition even when the target has a different color', async () => {
+  const pixel = await render(`<style>.palette { color: blue }</style>
+    <defs class="palette"><filter id="fx" filterUnits="userSpaceOnUse">
+    <feDropShadow dx="12" dy="0" stdDeviation="0" style="color:inherit; flood-color:currentColor"/>
+    </filter></defs>
+    <rect color="red" width="10" height="20" filter="url(#fx)"/>`);
+  expect(pixel(15)).toEqual([0, 0, 255, 255]);
 });
 
 it.each([

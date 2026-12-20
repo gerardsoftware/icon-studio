@@ -439,7 +439,8 @@ function paintPath(
       paint.setColor(color(ck, value === 'currentColor' ? (a.color ?? 'black') : value, opacity));
     }
     if (stroke) {
-      const width = length(a['stroke-width'], Math.hypot(size.width, size.height) / Math.SQRT2, 1);
+      const diagonal = Math.hypot(size.width, size.height) / Math.SQRT2;
+      const width = length(a['stroke-width'], diagonal, 1);
       if (width <= 0) {
         continue;
       }
@@ -463,7 +464,7 @@ function paintPath(
       paint.setStrokeMiter(length(a['stroke-miterlimit'], 1, 4));
       const dash = a['stroke-dasharray'];
       if (dash && dash !== 'none') {
-        const intervals = numbers(dash);
+        const intervals = numbers(dash, diagonal);
         if (intervals.some((n) => n < 0)) {
           throw new Error('Invalid SVG dash length');
         }
@@ -472,7 +473,7 @@ function paintPath(
             keep(
               ck.PathEffect.MakeDash(
                 intervals.length % 2 ? [...intervals, ...intervals] : intervals,
-                length(a['stroke-dashoffset']),
+                length(a['stroke-dashoffset'], diagonal),
               ),
             ),
           );

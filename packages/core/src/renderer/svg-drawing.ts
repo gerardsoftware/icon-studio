@@ -180,14 +180,14 @@ export function length(value: string | undefined, base = 1, fallback = 0) {
   return n * factor;
 }
 
-export function numbers(value = '') {
+export function numbers(value = '', percentageBase = 1) {
   if (!value.trim()) {
     return [];
   }
   return value
     .trim()
     .split(/[\s,]+/)
-    .map((v) => length(v));
+    .map((v) => length(v, percentageBase));
 }
 
 export function color(ck: CanvasKit, value: string, opacity = 1) {
