@@ -1,6 +1,7 @@
 import type { Canvas, CanvasKit, ImageFilter, RuntimeEffect } from '@open-pencil/canvaskit';
 import { color, currentColor, length, numbers } from './svg-drawing.ts';
 import type { Attributes, Box, Drawing, Keep, Size } from './svg-drawing.ts';
+import { linearBlend } from './svg-blend.ts';
 import { componentTransfer } from './svg-transfer.ts';
 
 const Crop = `
@@ -129,7 +130,7 @@ export function createFilter(
   size: Size,
   region: Box,
   bounds: Box,
-  drawReference: (canvas: Canvas, href: string) => void,
+  drawFilterImage: (canvas: Canvas, href: string, frame: Size, aspect?: string) => void,
 ) {
   const relative = filter.attrs.primitiveUnits === 'objectBoundingBox' ? bounds : undefined;
   let previous: FilterResult = { image: null, region };
@@ -183,13 +184,16 @@ export function createFilter(
     const source = name === 'feImage' || name === 'feFlood' || name === 'feMerge' ? null : input(a.in);
     switch (name) {
       case 'feImage': {
-        // The favicon lens samples a local group in the filter's coordinate system.
-        const href = a.href ?? a['xlink:href'];
-        if (!href?.startsWith('#')) {
-          throw new Error('SVG filter images require local references');
+        const href = (a.href ?? a['xlink:href'] ?? '').trim();
+        // Local groups keep their original coordinate system. Embedded documents
+        // and raster images fit the primitive's own viewport.
+        const local = href.startsWith('#');
+        const frame = local ? { x: 0, y: 0, ...size } : primitiveRegion(a, region, size, relative);
+        if (frame.width <= 0 || frame.height <= 0) {
+          return keep(factory.MakeShader(keep(ck.Shader.MakeColor(ck.TRANSPARENT, ck.ColorSpace.SRGB))));
         }
-        const width = Math.ceil(viewport.width),
-          height = Math.ceil(viewport.height);
+        const width = Math.ceil(viewport.width * Math.min(1, frame.width / size.width));
+        const height = Math.ceil(viewport.height * Math.min(1, frame.height / size.height));
         const surface = ck.MakeSurface(width, height);
         if (!surface) {
           throw new Error('Cannot allocate SVG backdrop');
@@ -197,14 +201,16 @@ export function createFilter(
         try {
           const canvas = surface.getCanvas();
           canvas.clear(ck.TRANSPARENT);
-          canvas.scale(width / size.width, height / size.height);
-          drawReference(canvas, href);
+          canvas.scale(width / frame.width, height / frame.height);
+          drawFilterImage(canvas, href, frame, a.preserveAspectRatio);
           const image = keep(surface.makeImageSnapshot());
+          const sx = relative?.width ?? 1;
+          const sy = relative?.height ?? 1;
           const result = factory.MakeImage(
             image,
             { filter: ck.FilterMode.Linear, mipmap: ck.MipmapMode.None },
             ck.XYWHRect(0, 0, width, height),
-            ck.XYWHRect(0, 0, size.width, size.height),
+            ck.XYWHRect(frame.x / sx, frame.y / sy, frame.width / sx, frame.height / sy),
           );
           if (!result) {
             throw new Error('Cannot create SVG backdrop');
@@ -266,8 +272,13 @@ export function createFilter(
         }
         return keep(factory.MakeColorFilter(matrix, source));
       }
-      case 'feBlend':
-        return keep(factory.MakeBlend(svgBlendMode(ck, a.mode), input(a.in2), source));
+      case 'feBlend': {
+        const background = input(a.in2);
+        if (usesLinearRGB(node)) {
+          return linearBlend(ck, keep, a.mode, background, source);
+        }
+        return keep(factory.MakeBlend(svgBlendMode(ck, a.mode), background, source));
+      }
       case 'feComposite': {
         const background = input(a.in2);
         if (a.operator === 'arithmetic') {

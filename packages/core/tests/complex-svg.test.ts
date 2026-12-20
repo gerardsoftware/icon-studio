@@ -141,6 +141,46 @@ it('keeps embedded SVG references local and decodes PNGs without a browser', asy
   expect(pixel(30)).toEqual([255, 0, 0, 255]);
 });
 
+it('keeps local filter image references in user coordinates', async () => {
+  const pixel = await render(`<defs><g id="backdrop"><rect x="10" width="10" height="20" fill="red"/></g></defs>
+    <filter id="fx" filterUnits="userSpaceOnUse">
+      <feImage href="#backdrop" x="5" y="0" width="25" height="20"/>
+    </filter><rect width="40" height="20" filter="url(#fx)"/>`);
+  expect(pixel(9)[3]).toBe(0);
+  expect(pixel(10)).toEqual([255, 0, 0, 255]);
+  expect(pixel(20)[3]).toBe(0);
+});
+
+it('fits a PNG filter image inside its subregion before using the named result', async () => {
+  const png = encodeBase64(encodePng(new Uint8Array([255, 0, 0, 255]), 1, 1));
+  const pixel = await render(`<filter id="fx" filterUnits="userSpaceOnUse" x="0" y="0" width="40" height="20">
+    <feImage href="data:image/png;base64,${png}" x="4" width="30" height="20" result="tile"/>
+    <feOffset in="tile" dx="2"/>
+    </filter><rect width="40" height="20" filter="url(#fx)"/>`);
+  expect(pixel(8)[3]).toBe(0);
+  expect(pixel(12)).toEqual([255, 0, 0, 255]);
+  expect(pixel(29)).toEqual([255, 0, 0, 255]);
+  expect(pixel(32)[3]).toBe(0);
+});
+
+it('draws embedded SVG filter images in object-relative coordinates', async () => {
+  const svg = encodeURIComponent('<svg viewBox="0 0 1 1"><rect width="1" height="1" fill="blue"/></svg>');
+  const pixel = await render(`<filter id="fx" primitiveUnits="objectBoundingBox">
+    <feImage xlink:href="data:image/svg+xml,${svg}" x=".25" y="0" width=".5" height="1" preserveAspectRatio="none"/>
+    </filter><rect x="10" width="20" height="20" filter="url(#fx)"/>`);
+  expect(pixel(14)[3]).toBe(0);
+  expect(pixel(20, 2)).toEqual([0, 0, 255, 255]);
+  expect(pixel(25)[3]).toBe(0);
+});
+
+it('rejects scripts in an embedded SVG filter image', async () => {
+  const svg = encodeURIComponent('<svg viewBox="0 0 1 1"><script/></svg>');
+  await expect(
+    render(`<filter id="fx"><feImage href="data:image/svg+xml,${svg}"/></filter>
+    <rect width="40" height="20" filter="url(#fx)"/>`),
+  ).rejects.toThrow(/script/i);
+});
+
 it('ignores editor subtrees before collecting styles, references and filter primitives', async () => {
   const pixel = await render(`<g xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd">
     <style>.mark { fill: red }</style>
@@ -249,6 +289,67 @@ it('inherits shadow color from the filter definition even when the target has a 
     </filter></defs>
     <rect color="red" width="10" height="20" filter="url(#fx)"/>`);
   expect(pixel(15)).toEqual([0, 0, 255, 255]);
+});
+
+it.each([
+  ['', '', 167],
+  ['color-interpolation-filters="sRGB"', '', 192],
+  ['color-interpolation-filters="sRGB"', 'color-interpolation-filters="linearRGB"', 167],
+] as const)('screens gray in the filter color space (%s %s)', async (filter, blend, expected) => {
+  const pixel = await render(`<filter id="fx" ${filter}>
+    <feFlood flood-color="#808080" result="gray"/>
+    <feBlend mode="screen" in="SourceGraphic" in2="gray" ${blend}/>
+    </filter><rect width="40" height="20" fill="#808080" filter="url(#fx)"/>`);
+  const [r, g, b, a] = pixel(20);
+  expect([g, b, a]).toEqual([r, r, 255]);
+  expect(Math.abs((r ?? 0) - expected)).toBeLessThanOrEqual(1);
+});
+
+// Reference values from the W3C blend equations in linear RGB, rounded after conversion to sRGB.
+it.each([
+  ['normal', [48, 192, 224]],
+  ['multiply', [37, 70, 140]],
+  ['screen', [210, 201, 236]],
+  ['overlay', [145, 98, 192]],
+  ['darken', [48, 96, 160]],
+  ['lighten', [208, 192, 224]],
+  ['color-dodge', [211, 136, 255]],
+  ['color-burn', [0, 0, 101]],
+  ['hard-light', [54, 113, 214]],
+  ['soft-light', [172, 100, 182]],
+  ['difference', [204, 172, 168]],
+  ['exclusion', [207, 191, 199]],
+  ['plus-lighter', [212, 210, 255]],
+  ['hue', [48, 167, 195]],
+  ['saturation', [226, 61, 164]],
+  ['color', [0, 169, 199]],
+  ['luminosity', [223, 130, 180]],
+] as const)('blends distinct linear colors with %s', async (mode, expected) => {
+  const pixel = await render(`<filter id="fx">
+    <feFlood flood-color="#d060a0" result="back"/>
+    <feBlend mode="${mode}" in="SourceGraphic" in2="back"/>
+    </filter><rect width="40" height="20" fill="#30c0e0" filter="url(#fx)"/>`);
+  const actual = pixel(10);
+  expect(actual[3]).toBe(255);
+  for (const [index, channel] of expected.entries()) {
+    expect(actual[index]).toBeGreaterThanOrEqual(channel - 1);
+    expect(actual[index]).toBeLessThanOrEqual(channel + 1);
+  }
+});
+
+it('preserves dark colors through linear RGB blend intermediates', async () => {
+  const pixel = await render(`<filter id="fx">
+    <feBlend in="SourceGraphic" in2="SourceGraphic" mode="normal"/>
+    </filter><rect width="40" height="20" fill="#041144" filter="url(#fx)"/>`);
+  expect(pixel(10)).toEqual([4, 17, 68, 255]);
+});
+
+it('blends a translucent foreground over a separate background in linear RGB', async () => {
+  const pixel = await render(`<filter id="fx">
+    <feFlood flood-color="blue" result="back"/>
+    <feBlend in="SourceGraphic" in2="back"/>
+    </filter><rect width="40" height="20" fill="red" fill-opacity=".5" filter="url(#fx)"/>`);
+  expect(pixel(10)).toEqual([188, 0, 187, 255]);
 });
 
 it.each([

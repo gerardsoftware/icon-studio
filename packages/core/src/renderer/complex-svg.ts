@@ -201,8 +201,13 @@ function drawDocument(ck: CanvasKit, target: Canvas, svg: string, viewport: Size
         const paint = keep(new ck.Paint());
         const region = effectRegion(definition, size, bounds);
         paint.setImageFilter(
-          createFilter(ck, definition, keep, walk.output, size, region, bounds, (backdrop, href) => {
-            draw(backdrop, resolve(href), size, {});
+          createFilter(ck, definition, keep, walk.output, size, region, bounds, (backdrop, href, frame, aspect) => {
+            if (href.startsWith('#')) {
+              draw(backdrop, resolve(href), size, {});
+            } else {
+              const attrs = { href, width: '100%', height: '100%', preserveAspectRatio: aspect };
+              drawImage(ck, backdrop, attrs, frame, walk, keep);
+            }
           }),
         );
         canvas.save();
