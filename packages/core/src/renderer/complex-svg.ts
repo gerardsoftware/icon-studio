@@ -5,7 +5,7 @@ import type { PixelBuffer } from '#renderer/pixel-buffer';
 import { loadSkia } from '#renderer/skia';
 import { color, gradient, length, numbers, parseDrawing, resolvePaint, shape, transform } from './svg-drawing.ts';
 import type { Attributes, Box, Drawing, Keep, ResolvedPaint, Size } from './svg-drawing.ts';
-import { createFilter } from './svg-filter.ts';
+import { createFilter, svgBlendMode } from './svg-filter.ts';
 
 const Definitions = new Set([
   'title',
@@ -191,29 +191,7 @@ function drawDocument(ck: CanvasKit, target: Canvas, svg: string, viewport: Size
       if (mask || clip || a.opacity || blend !== 'normal' || a.isolation === 'isolate') {
         const paint = keep(new ck.Paint());
         paint.setAlphaf(length(a.opacity, 1, 1));
-        const mode = new Map([
-          ['normal', ck.BlendMode.SrcOver],
-          ['multiply', ck.BlendMode.Multiply],
-          ['screen', ck.BlendMode.Screen],
-          ['overlay', ck.BlendMode.Overlay],
-          ['darken', ck.BlendMode.Darken],
-          ['lighten', ck.BlendMode.Lighten],
-          ['color-dodge', ck.BlendMode.ColorDodge],
-          ['color-burn', ck.BlendMode.ColorBurn],
-          ['exclusion', ck.BlendMode.Exclusion],
-          ['hue', ck.BlendMode.Hue],
-          ['saturation', ck.BlendMode.Saturation],
-          ['color', ck.BlendMode.Color],
-          ['luminosity', ck.BlendMode.Luminosity],
-          ['plus-lighter', ck.BlendMode.Plus],
-          ['difference', ck.BlendMode.Difference],
-          ['soft-light', ck.BlendMode.SoftLight],
-          ['hard-light', ck.BlendMode.HardLight],
-        ]).get(blend);
-        if (!mode) {
-          throw new Error(`Unsupported SVG blend mode: ${blend}`);
-        }
-        paint.setBlendMode(mode);
+        paint.setBlendMode(svgBlendMode(ck, blend));
         canvas.saveLayer(paint);
       }
       const beforeFilter = canvas.getSaveCount();

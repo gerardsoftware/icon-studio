@@ -59,6 +59,20 @@ it('applies dashed stylesheet strokes under transformed clip paths', async () =>
   expect(pixel(17)[3]).toBe(0);
 });
 
+it.each([
+  ['normal', [255, 0, 0, 255]],
+  ['screen', [255, 0, 255, 255]],
+] as const)('blends the source over a named shadow with %s', async (mode, overlap) => {
+  const pixel = await render(`<filter id="fx" filterUnits="userSpaceOnUse">
+    <feOffset in="SourceAlpha" dx="6" result="shift"/>
+    <feFlood flood-color="blue"/><feComposite in2="shift" operator="in" result="shadow"/>
+    <feBlend mode="${mode}" in="SourceGraphic" in2="shadow"/></filter>
+    <rect x="4" y="5" width="10" height="10" fill="red" filter="url(#fx)"/>`);
+  expect(pixel(6)).toEqual([255, 0, 0, 255]);
+  expect(pixel(12)).toEqual(overlap);
+  expect(pixel(18)).toEqual([0, 0, 255, 255]);
+});
+
 it('merges named shadow filter inputs behind the source', async () => {
   const pixel = await render(`<filter id="shadow" filterUnits="userSpaceOnUse">
     <feGaussianBlur in="SourceAlpha" stdDeviation="1"/><feOffset dx="12" result="shift"/>

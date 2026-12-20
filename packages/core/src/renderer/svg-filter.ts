@@ -12,6 +12,32 @@ const Arithmetic = `
     return half4(min(v.rgb, v.aaa), v.a);
   }`;
 
+export function svgBlendMode(ck: CanvasKit, blend = 'normal') {
+  const mode = new Map([
+    ['normal', ck.BlendMode.SrcOver],
+    ['multiply', ck.BlendMode.Multiply],
+    ['screen', ck.BlendMode.Screen],
+    ['overlay', ck.BlendMode.Overlay],
+    ['darken', ck.BlendMode.Darken],
+    ['lighten', ck.BlendMode.Lighten],
+    ['color-dodge', ck.BlendMode.ColorDodge],
+    ['color-burn', ck.BlendMode.ColorBurn],
+    ['exclusion', ck.BlendMode.Exclusion],
+    ['hue', ck.BlendMode.Hue],
+    ['saturation', ck.BlendMode.Saturation],
+    ['color', ck.BlendMode.Color],
+    ['luminosity', ck.BlendMode.Luminosity],
+    ['plus-lighter', ck.BlendMode.Plus],
+    ['difference', ck.BlendMode.Difference],
+    ['soft-light', ck.BlendMode.SoftLight],
+    ['hard-light', ck.BlendMode.HardLight],
+  ]).get(blend);
+  if (!mode) {
+    throw new Error(`Unsupported SVG blend mode: ${blend}`);
+  }
+  return mode;
+}
+
 /** SVG's omitted input is the previous result. Skia uses null for the original layer. */
 export function createFilter(
   ck: CanvasKit,
@@ -119,6 +145,8 @@ export function createFilter(
         }
         return keep(factory.MakeColorFilter(keep(ck.ColorFilter.MakeMatrix(values)), source));
       }
+      case 'feBlend':
+        return keep(factory.MakeBlend(svgBlendMode(ck, a.mode), input(a.in2), source));
       case 'feComposite': {
         const background = input(a.in2);
         if (a.operator === 'arithmetic') {
