@@ -105,8 +105,9 @@ export function readSvgElements(content: string): ReadonlyArray<XmlElement> | st
 }
 
 const SvgNamespace = 'http://www.w3.org/2000/svg';
+const DescriptiveElements = new Set(['metadata', 'title', 'desc']);
 
-/** Keep validation on the full document, but exclude metadata from drawing and style lookup. */
+/** Keep validation on the full document, but exclude descriptive subtrees from drawing and style lookup. */
 export function readDrawingElements(content: string) {
   const elements = readSvgElements(content);
   if (typeof elements === 'string') {
@@ -117,7 +118,7 @@ export function readDrawingElements(content: string) {
     if (element.start < skipUntil) {
       return false;
     }
-    if (svgLocalName(element) === 'metadata' || !inSvgNamespace(element)) {
+    if (DescriptiveElements.has(svgLocalName(element)) || !inSvgNamespace(element)) {
       skipUntil = element.end;
       return false;
     }

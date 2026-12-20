@@ -264,8 +264,6 @@ const ExportableElements = new Set([
   'stop',
   'clipPath',
   'use',
-  'title',
-  'desc',
 ]);
 
 /**
@@ -321,6 +319,9 @@ function canImportElements(elements: ReadonlyArray<XmlElement>) {
     }
     // OpenPencil treats percentage geometry and physical lengths as bare user units.
     return properties.every(([name, value]) => {
+      if (name === 'stop-color' && normalize(value) === 'currentcolor') {
+        return false;
+      }
       if (
         /^(?:x|y|width|height|cx|cy|r|rx|ry|fx|fy|fr|[xy][12]|stroke-width)$/.test(name) &&
         /(?:in|pt|pc|cm|mm|q)\s*$/i.test(value)

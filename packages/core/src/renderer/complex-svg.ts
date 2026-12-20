@@ -8,8 +8,6 @@ import type { Attributes, Box, Drawing, Keep, ResolvedPaint, Size } from './svg-
 import { createFilter, svgBlendMode } from './svg-filter.ts';
 
 const Definitions = new Set([
-  'title',
-  'desc',
   'style',
   'defs',
   'clipPath',

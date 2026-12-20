@@ -190,6 +190,25 @@ export function numbers(value = '', percentageBase = 1) {
     .map((v) => length(v, percentageBase));
 }
 
+function explicitColor(value?: string) {
+  const paint = value?.trim();
+  if (!paint || /^(?:inherit|unset|currentcolor)$/i.test(paint)) {
+    return undefined;
+  }
+  return paint.toLowerCase() === 'initial' ? 'black' : paint;
+}
+
+// Stops and filter primitives inherit through the definition, independently of the painted shape.
+export function currentColor(node: Drawing) {
+  for (let element: Drawing | undefined = node; element; element = element.parent) {
+    const value = explicitColor(element.attrs.color);
+    if (value) {
+      return value;
+    }
+  }
+  return 'black';
+}
+
 export function color(ck: CanvasKit, value: string, opacity = 1) {
   if (value.toLowerCase() === 'transparent') {
     return ck.TRANSPARENT;
@@ -320,6 +339,10 @@ export function resolvePaint(resolve: Resolve, value: string): ResolvedPaint {
     const href: string | undefined = current.attrs.href ?? current.attrs['xlink:href'];
     current = href ? resolve(href) : undefined;
   }
+  if (node.name !== 'pattern') {
+    // Borrowed stops inherit the referencing gradient's resolved color.
+    attrs.color = explicitColor(attrs.color) ?? currentColor(node);
+  }
   return { name: node.name, attrs, content };
 }
 
@@ -331,14 +354,9 @@ export function gradient(ck: CanvasKit, { name, attrs, content }: ResolvedPaint,
       continue;
     }
     const a = stop.attrs;
-    const value = a['stop-color'] ?? 'black';
-    colors.push(
-      color(
-        ck,
-        value === 'currentColor' ? (a.color ?? attrs.color ?? 'black') : value,
-        length(a['stop-opacity'], 1, 1),
-      ),
-    );
+    const value = a['stop-color']?.trim() ?? 'black';
+    const paint = value.toLowerCase() === 'currentcolor' ? (explicitColor(a.color) ?? attrs.color ?? 'black') : value;
+    colors.push(color(ck, paint, length(a['stop-opacity'], 1, 1)));
     positions.push(Math.min(1, Math.max(positions.at(-1) ?? 0, length(a.offset))));
   }
   if (colors.length < 2) {

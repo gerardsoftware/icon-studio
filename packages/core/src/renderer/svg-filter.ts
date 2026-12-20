@@ -1,5 +1,5 @@
 import type { Canvas, CanvasKit, ImageFilter, RuntimeEffect } from '@open-pencil/canvaskit';
-import { color, length, numbers } from './svg-drawing.ts';
+import { color, currentColor, length, numbers } from './svg-drawing.ts';
 import type { Attributes, Box, Drawing, Keep, Size } from './svg-drawing.ts';
 import { componentTransfer } from './svg-transfer.ts';
 
@@ -110,17 +110,6 @@ function colorMatrix(type = 'matrix', values?: string) {
     r - 0.787 * s,     g + 0.715 * s,      b + c + 0.072 * s, 0, 0,
     0,                 0,                  0,                 1, 0,
   ];
-}
-
-// Filter primitives inherit color through the definition, independently of the painted shape.
-function currentColor(node: Drawing) {
-  for (let element: Drawing | undefined = node; element; element = element.parent) {
-    const value = element.attrs.color?.trim();
-    if (value && !/^(?:inherit|unset|currentcolor)$/i.test(value)) {
-      return value.toLowerCase() === 'initial' ? 'black' : value;
-    }
-  }
-  return 'black';
 }
 
 function usesLinearRGB(node: Drawing): boolean {

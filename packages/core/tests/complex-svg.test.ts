@@ -24,6 +24,29 @@ it('clips nested viewports and applies a luminance mask to the whole use instanc
   expect(pixel(31)[3]).toBe(0);
 });
 
+it('inherits currentColor for gradient stops and respects local overrides and opacity', async () => {
+  const pixel = await render(`<style>svg { color: red } stop { stop-color: currentColor }</style>
+    <defs>
+      <linearGradient id="root"><stop/><stop offset="1"/></linearGradient>
+      <radialGradient id="local" color="blue"><stop color="inherit" stop-opacity=".5"/><stop offset="1" stop-opacity=".5"/></radialGradient>
+      <linearGradient id="override"><stop color="white"/><stop offset="1" color="white"/></linearGradient>
+    </defs>
+    <rect width="10" height="20" fill="url(#root)" color="blue"/>
+    <rect x="10" width="10" height="20" fill="url(#local)"/>
+    <rect x="20" width="10" height="20" fill="url(#override)"/>`);
+  expect(pixel(5)).toEqual([255, 0, 0, 255]);
+  expect(pixel(15)).toEqual([0, 0, 255, 128]);
+  expect(pixel(25)).toEqual([255, 255, 255, 255]);
+});
+
+it('preserves the referencing gradient color when borrowing stops', async () => {
+  const pixel = await render(`<defs color="red">
+    <linearGradient id="base"><stop stop-color="currentColor"/><stop offset="1" stop-color="currentColor"/></linearGradient>
+    <linearGradient id="alias" href="#base" color="blue"/>
+    </defs><rect width="40" height="20" fill="url(#alias)"/>`);
+  expect(pixel(10)).toEqual([0, 0, 255, 255]);
+});
+
 it('colors a monochrome export through a white alpha silhouette and an object bounding box gradient', async () => {
   const pixel = await render(`
     <filter id="white"><feColorMatrix values="0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 1 0"/></filter>
@@ -293,6 +316,18 @@ it('clips object-relative primitives to a translated group and inherits the inpu
   expect(pixel(20)).toEqual([255, 0, 0, 255]);
   expect(pixel(24)).toEqual([255, 0, 0, 255]);
   expect(pixel(25)[3]).toBe(0);
+});
+
+it('skips descriptions in filters and merge nodes without changing the prior result', async () => {
+  const pixel = await render(`<filter id="fx" filterUnits="userSpaceOnUse">
+    <title>Shadow</title><feOffset dx="12"/>
+    <desc>Use the offset image</desc><feOffset dx="2" result="shift"/>
+    <feMerge><title>Both layers</title><feMergeNode in="shift"/><desc>Original</desc>
+      <feMergeNode in="SourceGraphic"/></feMerge><desc>End</desc>
+    </filter><rect width="10" height="20" fill="red" filter="url(#fx)"/>`);
+  expect(pixel(5)).toEqual([255, 0, 0, 255]);
+  expect(pixel(13)[3]).toBe(0);
+  expect(pixel(14)).toEqual([255, 0, 0, 255]);
 });
 
 it('merges named shadow filter inputs behind the source', async () => {
