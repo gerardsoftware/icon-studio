@@ -14,6 +14,7 @@ import { ShortcutsDialog } from '#components/shortcuts-dialog';
 import { ProjectHome } from '#components/project-library';
 import { ShareDialog } from '#components/share-dialog';
 import { Stage } from '#components/stage';
+import { UpdateToast } from '#components/update-toast';
 import { useWorkspace } from '#studio/workspace';
 import type { StudioLocation } from '#studio/workspace';
 import { Alert, AlertAction, AlertDescription } from '#components/ui/alert';
@@ -58,13 +59,6 @@ function Studio(location: StudioLocation) {
       ?.setAttribute('content', theme.mode === 'dark' ? '#101010' : '#ffffff');
   }, [theme.mode]);
 
-  useEffect(() => {
-    if (import.meta.env.PROD && 'serviceWorker' in navigator) {
-      void navigator.serviceWorker.register('/sw.js').catch((error: unknown) => {
-        setError('Offline access unavailable. ' + String(error));
-      });
-    }
-  }, []);
   const [isShareOpen, setIsShareOpen] = useState(false);
   const [isExportOpen, setIsExportOpen] = useState(false);
   const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
@@ -353,6 +347,11 @@ function Studio(location: StudioLocation) {
           Drop images to add layers or a project to open it
         </span>
       </div>
+      <UpdateToast
+        dirty={workspace.dirty}
+        busy={workspace.saving || workspace.openingShare || isGestureActive || isModalOpen}
+        onError={setError}
+      />
       <ShareDialog state={state} engine={engine} open={isShareOpen} onOpenChange={setIsShareOpen} />
       <ExportDialog state={state} engine={engine} isOpen={isExportOpen} onOpenChange={setIsExportOpen} />
       <NewIconDialog engine={engine} open={isNewOpen} onOpenChange={setIsNewOpen} onChoose={choosePreset} />

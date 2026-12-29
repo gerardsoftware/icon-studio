@@ -1,5 +1,6 @@
 import { Effect } from 'effect';
 
+import { doubleStrokeWidth } from './shapes.ts';
 import { colorAlpha, interpolateColor } from './color.ts';
 import { AssetError } from '#errors';
 import type { ValidationIssue } from '#errors';
@@ -284,7 +285,7 @@ interface ParsedXmlDocument {
   readonly inner: string;
 }
 
-type AttributeVisitor = (tag: string, attribute: string, value: string, start: number) => void;
+type AttributeVisitor = (tag: string, attribute: string, value: string, start: number, tagStart: number) => void;
 
 /** Editable presentation attributes and inline declarations with offsets in the original XML. */
 export function listSvgStyles(content: string) {
@@ -294,10 +295,13 @@ export function listSvgStyles(content: string) {
     value: string;
     start: number;
     implicit?: boolean;
+    renderedWidth?: { start: number; value: string };
   }> = [];
   let hasFill = false;
   let hasWidth = false;
-  function collect(element: string, property: string, raw: string, start: number) {
+  let stencil = -1;
+  let aligned: { tagStart: number; start: number; value: string } | undefined;
+  function collect(element: string, property: string, raw: string, start: number, tagStart?: number) {
     if (property !== 'fill' && property !== 'stroke' && property !== 'stop-color' && property !== 'stroke-width') {
       return;
     }
@@ -309,12 +313,38 @@ export function listSvgStyles(content: string) {
     }
     const value = raw.trim();
     if (value && !/^(?:none|inherit|transparent|url\(|var\()/i.test(value)) {
-      fields.push({ element, property, value, start: start + raw.indexOf(value) });
+      const offset = start + raw.indexOf(value);
+      if (
+        property === 'stroke-width' &&
+        aligned &&
+        tagStart === aligned.tagStart &&
+        doubleStrokeWidth(aligned.value) === value
+      ) {
+        fields.push({
+          element,
+          property,
+          value: aligned.value,
+          start: aligned.start,
+          renderedWidth: { start: offset, value },
+        });
+      } else {
+        fields.push({ element, property, value, start: offset });
+      }
     }
   }
-  const xml = parseXmlDocument(content, (element, attribute, value, start) => {
+  const xml = parseXmlDocument(content, (element, attribute, value, start, tagStart) => {
+    // Generated stencils have no editable paint. Aligned outlines expose the logical width to
+    // the same style index as their centered counterparts, including in grouped SVG assets.
+    if (attribute === 'data-icon-studio' && value === 'stencil') {
+      stencil = tagStart;
+    } else if (attribute === 'data-icon-studio-width') {
+      aligned = { tagStart, value, start };
+    }
+    if (tagStart === stencil) {
+      return;
+    }
     if (attribute !== 'style') {
-      collect(element, attribute, value, start);
+      collect(element, attribute, value, start, tagStart);
       return;
     }
     for (const match of value.matchAll(/(?:^|[;{])\s*(fill|stroke|stop-color|stroke-width)\s*:\s*([^;!}]+)/gi)) {
@@ -335,6 +365,21 @@ export function listSvgStyles(content: string) {
     fields.unshift({ property: 'fill', element: 'svg', value: '#000000', start, implicit: true });
   }
   return fields;
+}
+
+/** Apply one indexed style to its original SVG. Apply multiple edits in reverse source order. */
+export function replaceSvgStyle(svg: string, field: ReturnType<typeof listSvgStyles>[number], value: string) {
+  const { start, renderedWidth } = field;
+  if (field.implicit) {
+    return svg.slice(0, start) + ` ${field.property}="${value}"` + svg.slice(start);
+  }
+  if (renderedWidth) {
+    svg =
+      svg.slice(0, renderedWidth.start) +
+      doubleStrokeWidth(value) +
+      svg.slice(renderedWidth.start + renderedWidth.value.length);
+  }
+  return svg.slice(0, start) + value + svg.slice(start + field.value.length);
 }
 
 export interface XmlElement {
@@ -369,7 +414,7 @@ function parseXmlDocument(
       return 'Unexpected text outside the root element';
     }
     if (stack.at(-1) === 'style') {
-      visit?.('style', 'style', text, index);
+      visit?.('style', 'style', text, index, index);
     }
     const entityError = stack.length > 0 ? findEntityError(text) : undefined;
     if (entityError !== undefined) {
@@ -603,7 +648,7 @@ function parseXmlStartTag(
     if (entityError !== undefined) {
       return `${entityError} in attribute "${attrName}" of <${name}>`;
     }
-    visit?.(name, attrName, value, valueStart);
+    visit?.(name, attrName, value, valueStart, start);
     attributes.push([attrName, value]);
     index = valueEnd + 1;
   }

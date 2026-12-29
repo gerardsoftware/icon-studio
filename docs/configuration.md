@@ -65,7 +65,36 @@ For example, this layer draws a circle in the upper right of a 24 × 24 frame.
 - `transform` preserves SVG transforms such as `translate(4 8) scale(2)`.
 - `paint` holds source SVG attributes, including inherited fills and strokes. Both `fill-rule` and `clip-rule` accept `evenodd` or `nonzero`. Use the layer’s `fill` to override the source color. Use `variants.<id>.layers.<layerId>.shape` to override geometry in one variant.
 
-A centered stroke can extend beyond a shape’s source frame without changing its scale. If the stroke reaches the final icon boundary, reduce the layer’s `scale` to leave room.
+### Strokes
+
+For closed shapes, set `strokePosition` to `inside`, `center` (default), or `outside`. Leave open paths centered. Stroke position changes where the outline falls without resizing the shape.
+
+This rectangle has a two-unit dashed outline outside its edges.
+
+```json
+{
+  "type": "rectangle",
+  "viewBox": [0, 0, 48, 48],
+  "width": 36,
+  "height": 28,
+  "strokePosition": "outside",
+  "paint": {
+    "fill": "#FFD166",
+    "stroke": "#102040",
+    "stroke-width": "2",
+    "stroke-linejoin": "round",
+    "stroke-linecap": "round",
+    "stroke-dasharray": "6 4",
+    "stroke-opacity": "0.8"
+  }
+}
+```
+
+- `stroke-dasharray` alternates dash and gap lengths in source units. Omit it or use `none` for a solid line.
+- `stroke-linecap` sets the ends of open paths and dashes to `butt`, `round`, or `square`. For corners, set `stroke-linejoin` to `miter`, `round`, or `bevel`.
+- `fill-opacity` and `stroke-opacity` multiply the corresponding color’s alpha. Layer opacity applies to the combined result.
+
+SVG exports use a clip path or mask for aligned strokes. If the stroke reaches the final icon boundary, reduce the layer’s `scale` to leave room.
 
 ### Linked SVG Shapes
 

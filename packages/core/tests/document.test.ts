@@ -3,6 +3,7 @@ import {
   deriveRenderVariant,
   exportNativeRecipe,
   IconDocumentSchema,
+  listSvgStyles,
   resolveRecipeFromMemory,
   validateResolvedRecipe,
   writeDocument,
@@ -87,10 +88,45 @@ describe('Icon Studio documents', () => {
     { transform: 'translate(0 0)" onclick="run()' },
     { paint: { fill: 'url(https://example.com/image.svg)' } },
     { paint: { stroke: 'red" onload="run()' } },
+    { paint: { 'stroke-dasharray': '1 -2' } },
+    { paint: { 'stroke-dasharray': '1" onload="run()' } },
+    { strokePosition: 'inset' },
     { viewBox: [0, 0, -10, 10] },
   ])('rejects unsafe or invalid native shape data %o', (fields) => {
     const layer = { type: 'path', d: 'M0 0L1 1Z', ...fields };
     expect(Schema.is(IconDocumentSchema)({ $version: 1, layers: [layer] })).toBe(false);
+  });
+
+  it('keeps width edits and color bindings on the same style slots across stroke positions', async () => {
+    const layers = (['center', 'inside', 'outside'] as const).map((strokePosition) => ({
+      type: 'ellipse' as const,
+      width: 48,
+      height: 42,
+      strokePosition,
+      paint: {
+        fill: '#000000',
+        stroke: '#FFFFFF',
+        'stroke-width': strokePosition === 'outside' ? '5%' : '5px',
+        'stroke-dasharray': '4 2',
+      },
+      styles: { 0: '#AA0000', 1: '$ink', 2: 3.5 },
+    }));
+    const doc = { $version: 1, layers, variables: { ink: '#00FF00' } } satisfies IconDocument;
+    const result = await Effect.runPromise(resolveRecipeFromMemory(doc, new Map()));
+    for (const [index, layer] of (result.recipe.layers ?? []).entries()) {
+      if (layer.type === 'group' || !layer.src) {
+        throw new Error('Expected an SVG layer');
+      }
+      expect(listSvgStyles(layer.src).map(({ value }) => value)).toEqual([
+        '#AA0000',
+        '#00FF00',
+        index === 2 ? '3.5%' : '3.5px',
+      ]);
+    }
+    const saved = writeDocument(result.config);
+    expect(saved).toMatchObject(doc);
+    const reopened = await Effect.runPromise(resolveRecipeFromMemory(saved, new Map()));
+    expect(reopened.recipe).toEqual(result.recipe);
   });
 
   it('keeps background gradient angles, coincident stops and per-design variables on save', async () => {

@@ -8,6 +8,10 @@ import type { Dispatch } from 'react';
 
 import { Checkerboard, ColorEditor, ColorPopoverContent } from '#components/color-editor';
 import { fieldLabel, IconButton, numeric, NumericField, Segmented } from '#components/controls';
+import { ShapeSize, ShapeFill } from '#components/shape-properties';
+import { ShapeStroke } from '#components/shape-stroke';
+import { readEditableShape } from '#studio/shape';
+import type { ShapeChange } from '#studio/shape';
 import { GradientEditor } from '#components/gradient-editor';
 import { gradientPaint } from '#studio/gradient';
 import { Button } from '#components/ui/button';
@@ -54,7 +58,14 @@ function collectPaints(sources: ReadonlyArray<SvgSource>, grouped: boolean) {
         property === 'stroke-width'
           ? undefined
           : parseColor(value.toLowerCase() === 'currentcolor' ? '#000000' : value);
-      if (!parsed && !(property === 'stroke-width' && /^(?:\d+\.?\d*|\.\d+)(?:px)?$/.test(value))) {
+      if (
+        !parsed &&
+        !(
+          property === 'stroke-width' &&
+          /^(?:\d+\.?\d*|\.\d+)(?:[Ee][+-]?\d+)?(?:px|%)?$/.test(value) &&
+          Number.isFinite(Number.parseFloat(value))
+        )
+      ) {
         continue;
       }
       const paint = parsed ? formatColor(parsed, 'hex').toUpperCase() : value;
@@ -98,6 +109,7 @@ function StrokeWidth({ paint, dispatch }: { readonly paint: Paint; readonly disp
         <NumericField
           slider
           label="Stroke Width"
+          unit={paint.value.endsWith('%') ? '%' : ''}
           value={width}
           min={0}
           max={Math.max(100, width)}
@@ -116,6 +128,13 @@ function StrokeWidth({ paint, dispatch }: { readonly paint: Paint; readonly disp
 export function LayerFill(props: FillProps) {
   const members = useContext(StyleTargets);
   const context = useContext(VariablesContext);
+  const state = context?.state;
+  const layer = state?.config.recipe.layers?.[props.index];
+  const shape =
+    !members && state?.design === 'default' && layer && layer.type !== 'group'
+      ? readEditableShape(layer, state.files)
+      : undefined;
+  const editShape = (change: ShapeChange) => props.dispatch({ type: 'edit-shape', index: props.index, change });
   const fields = collectPaints(props.sources, Boolean(members));
   const fills = fields.filter((field) => field.property === 'fill' || field.property === 'stop-color');
   const strokes = fields.filter((field) => field.property === 'stroke' || field.property === 'stroke-width');
@@ -140,25 +159,74 @@ export function LayerFill(props: FillProps) {
   if (primary) {
     counts.set(primary.property, 1);
   }
+  const picker = (
+    <StyleTargets value={primary && members ? primary.targets : members}>
+      <FillPicker
+        compact={!!shape}
+        {...props}
+        primary={primary}
+        sourceColor={fills[0]?.value}
+        onRestoreMode={
+          restoreMode
+            ? () =>
+                dispatchStyle(props.dispatch, members, {
+                  type: dark ? 'inherit-property' : 'reset-property',
+                  property: 'fill',
+                  index: props.index,
+                })
+            : undefined
+        }
+      />
+    </StyleTargets>
+  );
+  const width = strokes.find((paint) => paint.property === 'stroke-width');
+  const weightTarget = width?.targets[0];
+  const stroke = strokes.find((paint) => paint.property === 'stroke');
+  const colorTarget = stroke?.targets[0];
+  if (shape) {
+    return (
+      <>
+        <ShapeSize shape={shape} onChange={editShape} />
+        <ShapeFill shape={shape} onChange={editShape}>
+          {picker}
+        </ShapeFill>
+        {width && weightTarget && shape.paint?.stroke !== 'none' && (
+          <ShapeStroke
+            shape={shape}
+            onChange={editShape}
+            weight={width.value}
+            field={weightTarget.field}
+            onWeight={(weight) =>
+              props.dispatch({
+                type: 'set-stroke-width',
+                layer: props.index,
+                index: weightTarget.field,
+                width: weight,
+                svg: weightTarget.svg,
+              })
+            }
+          >
+            {source && stroke && colorTarget ? (
+              <Property compact name={`svg.${colorTarget.field}`} label="Stroke">
+                <VariableColor
+                  compact
+                  label="Stroke"
+                  value={stroke.value}
+                  target={{ layer: props.index, slot: 'svg', index: colorTarget.field }}
+                  svg={colorTarget.svg}
+                />
+              </Property>
+            ) : (
+              <span className="text-xs text-muted-foreground">{source ? 'Source' : 'Layer Fill'}</span>
+            )}
+          </ShapeStroke>
+        )}
+      </>
+    );
+  }
   return (
     <div className="grid gap-2.5 border-t px-4 py-3">
-      <StyleTargets value={primary && members ? primary.targets : members}>
-        <FillPicker
-          {...props}
-          primary={primary}
-          sourceColor={fills[0]?.value}
-          onRestoreMode={
-            restoreMode
-              ? () =>
-                  dispatchStyle(props.dispatch, members, {
-                    type: dark ? 'inherit-property' : 'reset-property',
-                    property: 'fill',
-                    index: props.index,
-                  })
-              : undefined
-          }
-        />
-      </StyleTargets>
+      {picker}
       {rest.map((paint) => {
         const first = paint.targets[0];
         if (!first) {
@@ -189,6 +257,7 @@ export function LayerFill(props: FillProps) {
 /** Keep one popover mounted while switching between source colors and layer-wide paint. */
 function FillPicker(
   props: FillProps & {
+    readonly compact: boolean;
     readonly primary: Paint | undefined;
     readonly sourceColor: string | undefined;
     readonly onRestoreMode: (() => void) | undefined;
@@ -249,12 +318,17 @@ function FillPicker(
     />
   );
   return (
-    <Property name={first ? `svg.${first.field}` : 'fill'} label="Fill">
-      <div className="grid grid-cols-[6.25rem_minmax(0,1fr)] items-center gap-2.5">
-        <span className="text-sm font-semibold">Fill</span>
+    <Property compact={props.compact} name={first ? `svg.${first.field}` : 'fill'} label="Fill">
+      <div className={props.compact ? 'grid min-w-0' : 'grid grid-cols-[6.25rem_minmax(0,1fr)] items-center gap-2.5'}>
+        {!props.compact && <span className="text-sm font-semibold">Fill</span>}
         <Popover>
           <PopoverTrigger
-            render={<Button variant="outline" className="min-w-0 justify-start gap-2" />}
+            render={
+              <Button
+                variant="outline"
+                className={cn('min-w-0 justify-start gap-2', props.compact && 'h-8 rounded-md bg-control px-2')}
+              />
+            }
             aria-label="Layer Fill"
           >
             {value ? (
@@ -267,7 +341,9 @@ function FillPicker(
             <span className={cn('truncate text-[13px]', !gradient && value && !color?.displayName && numeric)}>
               {mixed ? 'Mixed' : gradient ? 'Linear Gradient' : (color?.displayName ?? value ?? sourceLabel)}
             </span>
-            <ChevronDownIcon aria-hidden="true" className="ml-auto size-3.5 text-muted-foreground" />
+            {!props.compact && (
+              <ChevronDownIcon aria-hidden="true" className="ml-auto size-3.5 text-muted-foreground" />
+            )}
           </PopoverTrigger>
           <ColorPopoverContent title="Layer Fill">
             {color && value ? (

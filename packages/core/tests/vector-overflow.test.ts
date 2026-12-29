@@ -55,3 +55,37 @@ it('keeps both halves of a centered stroke in vector exports without moving the 
     expect([...edge.subarray(x * 4, (x + 1) * 4)]).toEqual([238, 238, 238, 255]);
   }
 });
+
+it.each([
+  { span: 100, geometry: { type: 'rectangle' as const, width: 100, height: 100 } },
+  { span: 24, geometry: { type: 'rectangle' as const, width: 100, height: 100 } },
+  { span: 24, geometry: { type: 'path' as const, d: 'M162 -38H262V62H162Z', transform: 'translate(-200 0)' } },
+])('keeps outside dashes on a $geometry.type in a $span-unit viewport', async ({ span, geometry }) => {
+  const recipe = await Effect.runPromise(
+    resolveRecipeFromMemory(
+      {
+        $version: 1,
+        background: { fill: 'transparent' },
+        layers: [
+          {
+            ...geometry,
+            viewBox: [0, 0, span, span],
+            scale: span / 2,
+            strokePosition: 'outside',
+            paint: { fill: '#00f', stroke: '#f00', 'stroke-width': '6', 'stroke-dasharray': '12 8' },
+            effects: { glass: false },
+          },
+        ],
+      },
+      new Map(),
+    ),
+  );
+  const { svg } = composeVectorFavicon(recipe, 200);
+  const rgba = await sharp(Buffer.from(svg)).ensureAlpha().raw().toBuffer();
+  // The shape starts at (50,50). Its first dash runs from x=50 to x=62, six pixels above the edge.
+  const pixel = (x: number, y: number) => [...rgba.subarray((y * 200 + x) * 4, (y * 200 + x + 1) * 4)];
+  expect(pixel(56, 43)[3]).toBe(0);
+  expect(pixel(56, 45)).toEqual([255, 0, 0, 255]);
+  expect(pixel(56, 51)).toEqual([0, 0, 255, 255]);
+  expect(pixel(66, 45)[3]).toBe(0);
+});

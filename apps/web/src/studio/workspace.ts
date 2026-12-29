@@ -212,6 +212,7 @@ export function useWorkspace(
     ready,
     failure,
     blocker,
+    dirty,
     saving,
     saveLabel: saving ? 'Saving…' : id && !dirty ? 'Saved' : 'Save',
   };

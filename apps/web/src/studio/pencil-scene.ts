@@ -7,7 +7,7 @@
 // A group is an unclipped frame over the whole artboard that holds its layers' wrappers. Recipe layers are top
 // first and page children paint bottom first, so both lists run in reverse.
 
-import { BlendModes, canImportVector, colorAlpha, getSquirclePath } from '@icon-studio/core/browser';
+import { BlendModes, canImportVector, colorAlpha, getSquirclePath, shapeSvg } from '@icon-studio/core/browser';
 import type { BlendMode, GroupLayerSpec, ImageLayerSpec, LayerSpec, NativeRecipe } from '@icon-studio/core/browser';
 import { exportBounds } from '@open-pencil/core/io/formats/raster';
 import { createSVGNodesFromImport, prepareSVGImport } from '@open-pencil/core/io/formats/svg';
@@ -38,6 +38,7 @@ import {
 import type { CanvasItem, ImageSize, LayerBox, LayerMeasure, LayerTransform, Point } from '#studio/canvas-geometry';
 import { ImageCache, readSourceBytes, resolveSource } from '#studio/layer-art';
 import type { ImageSource } from '#studio/layer-art';
+import { restyle } from '#studio/shape';
 import { isImageLayer, isLocked } from '#studio/state';
 import type { StudioState } from '#studio/state';
 
@@ -675,8 +676,13 @@ export class PencilScene {
         return { ...base, outlined: false };
       }
       const svg = new TextDecoder().decode(bytes);
-      const faithful = natural !== null && canImportVector(svg);
-      const imported = this.#importSvg(svg, frame, spec.name, wrapperId, color, faithful);
+      // A masked stroke draws the same outline more than once. Edit one network and
+      // measure the painted bounds from the full SVG, which also feeds the renderer.
+      const shape = spec.artwork?.shape;
+      const aligned = shape?.strokePosition && shape.strokePosition !== 'center';
+      const geometry = aligned ? restyle(shapeSvg({ ...shape, strokePosition: 'center' }), svg) : undefined;
+      const faithful = !aligned && natural !== null && canImportVector(svg);
+      const imported = this.#importSvg(geometry ?? svg, frame, spec.name, wrapperId, color, faithful);
       const outlined = faithful && imported.exact;
       return { ...base, ...imported, outlined };
     }

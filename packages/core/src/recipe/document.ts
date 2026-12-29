@@ -25,7 +25,7 @@ import type {
 } from './schema.ts';
 import { ShapeSchema, shapeSvg } from './shapes.ts';
 import { extractSvgElement } from './svg-elements.ts';
-import { listSvgStyles } from './svg.ts';
+import { listSvgStyles, replaceSvgStyle } from './svg.ts';
 import { decodeDataUrl } from './encoding.ts';
 
 interface Plate {
@@ -317,14 +317,12 @@ function compileDesign(
       }
       const v =
         typeof style === 'number'
-          ? String(style) + (field.value.endsWith('px') ? 'px' : '')
+          ? String(style) + (field.value.match(/(?:px|%)$/u)?.[0] ?? '')
           : color(style, { design, layer, child, slot: 'svg', index });
       if ((field.property === 'stroke-width') !== (typeof style === 'number')) {
         throw new Error(`layers.${layer}.styles.${key}: Expected ${field.property}`);
       }
-      const replacement = field.implicit ? ` ${field.property}="${v}"` : v;
-      svg =
-        svg.slice(0, field.start) + replacement + svg.slice(field.start + (field.implicit ? 0 : field.value.length));
+      svg = replaceSvgStyle(svg, field, v);
     }
     return svg;
   }

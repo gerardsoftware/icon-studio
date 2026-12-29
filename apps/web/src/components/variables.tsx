@@ -38,11 +38,13 @@ export function Property({
   name,
   label,
   scale,
+  compact,
   children,
 }: {
   readonly name: string;
   readonly label: string;
   readonly scale?: number;
+  readonly compact?: boolean;
   readonly children: ReactNode;
 }) {
   const context = useContext(VariablesContext);
@@ -75,7 +77,7 @@ export function Property({
       <div
         className={cn(
           'min-w-0',
-          name.startsWith('stop.') && 'only:col-span-full',
+          (compact || name.startsWith('stop.')) && 'only:col-span-full',
           linked && 'text-muted-foreground focus-within:text-foreground hover:text-foreground',
         )}
       >
@@ -203,6 +205,7 @@ export function VariablesSection({ state, dispatch }: VariableProps) {
 }
 
 interface VariableColorProps {
+  readonly compact?: boolean;
   readonly label: string;
   readonly value: string;
   readonly target: Omit<ColorBinding, 'design'>;
@@ -211,7 +214,7 @@ interface VariableColorProps {
 
 export function VariableColor(props: VariableColorProps) {
   const color = useVariableColor(props);
-  return color && <ColorField label={props.label} value={props.value} {...color} />;
+  return color && <ColorField compact={props.compact} label={props.label} value={props.value} {...color} />;
 }
 
 export function useVariableColor(props: VariableColorProps) {

@@ -2,6 +2,7 @@ import { expect, it } from 'vite-plus/test';
 
 import { encodePng } from '#packaging/png';
 import { encodeBase64 } from '#recipe/encoding';
+import { shapeSvg } from '#recipe/shapes';
 import { prepareVector } from '#renderer/open-pencil';
 import type { PixelBuffer } from '#renderer/pixel-buffer';
 import { rasterizeArtwork } from '#renderer/skia-artwork';
@@ -165,3 +166,24 @@ it('applies descendant styles only inside their group and repeats pattern tiles'
   expect(pixel(pixels, 26, 8)[3]).toBe(0);
   expect(pixel(pixels, 18, 40)).toEqual([0, 0, 255, 255]);
 });
+
+it.each([
+  { strokePosition: 'inside', edge: 12, hole: 38, clear: 8, center: 42 },
+  { strokePosition: 'outside', edge: 8, hole: 42, clear: 12, center: 38 },
+] as const)(
+  'paints an $strokePosition stroke on the correct side of each contour',
+  async ({ strokePosition, edge, hole, clear, center }) => {
+    const svg = shapeSvg({
+      type: 'path',
+      viewBox: [0, 0, 100, 100],
+      d: 'M10 10H90V90H10Z M40 40H60V60H40Z',
+      strokePosition,
+      paint: { fill: '#00f', stroke: '#f00', 'stroke-width': '4', 'fill-rule': 'evenodd' },
+    });
+    const pixels = await rasterizeArtwork(svg, 100, 100);
+    expect(pixel(pixels, edge, 50)).toEqual([255, 0, 0, 255]);
+    expect(pixel(pixels, hole, 50)).toEqual([255, 0, 0, 255]);
+    expect(pixel(pixels, clear, 50)).toEqual(strokePosition === 'inside' ? [0, 0, 0, 0] : [0, 0, 255, 255]);
+    expect(pixel(pixels, center, 50)).toEqual(strokePosition === 'inside' ? [0, 0, 0, 0] : [0, 0, 255, 255]);
+  },
+);
