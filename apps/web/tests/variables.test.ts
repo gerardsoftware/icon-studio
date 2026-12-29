@@ -340,3 +340,54 @@ describe('SVG styles', () => {
     expect(layerSource(stroked)).toContain('fill="none" stroke="red" stroke-width="4"');
   });
 });
+
+it('keeps stroke options on an open path through resets, color links and a variant width override', async () => {
+  const svg =
+    '<svg viewBox="0 0 24 24"><path d="M4 18L12 6L20 18" fill="none" stroke="#123456" stroke-width="2"/></svg>';
+  const styled = edit(
+    upload(svg),
+    brand,
+    { ...link, svg },
+    { type: 'add-variant', preset: 'dark' },
+    { type: 'set-stroke-width', layer: 0, index: 1, width: 4, svg },
+    { type: 'select-variant', id: 'default' },
+    { type: 'edit-shape', index: 0, change: { property: 'stroke-linecap', value: 'square' } },
+    { type: 'edit-shape', index: 0, change: { property: 'stroke-linejoin', value: 'bevel' } },
+    { type: 'edit-shape', index: 0, change: { property: 'stroke-opacity', value: 75 } },
+    { type: 'edit-shape', index: 0, change: { property: 'stroke-opacity', value: 50 } },
+  );
+  expect(layerSource(styled)).toContain('stroke-opacity="0.5"');
+  expect(layerSource(edit(styled, { type: 'undo' }))).not.toContain('stroke-opacity');
+  const reset = edit(styled, { type: 'reset-property', index: 0, property: 'shape.paint.stroke-linejoin' });
+  expect(layerSource(reset)).not.toContain('stroke-linejoin');
+  expect(reset.config.variants?.dark?.design?.recipe.layers?.[0]).toMatchObject({
+    src: expect.stringContaining('stroke-width="4" stroke-linecap="square" stroke-opacity="0.5"'),
+  });
+  const content = serializeRecipe(reset, 'wrapper');
+  const opened = edit(empty, await buildImportAction([{ path: 'icon.json', content }]));
+  const updated = edit(opened, { type: 'update-variable', index: 0, color: '#AABBCC' });
+  expect(layerSource(updated)).toContain(
+    'stroke="#AABBCC" stroke-width="2" stroke-linecap="square" stroke-opacity="0.5"',
+  );
+  expect(updated.config.variants?.dark?.design?.recipe.layers?.[0]).toMatchObject({
+    src: expect.stringContaining('stroke-width="4" stroke-linecap="square" stroke-opacity="0.5"'),
+  });
+});
+
+it('resizes a rectangle about its center and resets just the radius without losing its stroke', async () => {
+  const svg = '<svg viewBox="0 0 40 40"><rect x="2" y="3" width="20" height="10" rx="2" fill="#ef1234"/></svg>';
+  const state = edit(
+    upload(svg),
+    { type: 'set-stroke-width', layer: 0, index: 2, width: 1, svg },
+    { type: 'edit-shape', index: 0, change: { property: 'width', value: 16 } },
+    { type: 'edit-shape', index: 0, change: { property: 'height', value: 12 } },
+    { type: 'edit-shape', index: 0, change: { property: 'radius', value: 4 } },
+    { type: 'edit-shape', index: 0, change: { property: 'fill-opacity', value: 0 } },
+  );
+  expect(layerSource(state)).toContain('x="4" y="2" width="16" height="12" rx="4"');
+  const reset = edit(state, { type: 'reset-property', index: 0, property: 'shape.radius' });
+  const content = serializeRecipe(reset, 'wrapper');
+  const opened = edit(empty, await buildImportAction([{ path: 'icon.json', content }]));
+  expect(layerSource(opened)).toContain('width="16" height="12" rx="2"');
+  expect(layerSource(opened)).toContain('stroke-width="1" fill-opacity="0"');
+});

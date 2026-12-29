@@ -175,6 +175,29 @@ describe('Point editing placement', () => {
 });
 
 describe('Point editing in the canvas scene', () => {
+  it('keeps a single editable network when a path has an outside stroke', () => {
+    const { state, index } = withSpark(
+      { type: 'set-stroke-width', layer: 0, index: 2, width: 24, svg: shapeSvg(Shapes.spark) },
+      { type: 'edit-shape', index: 0, change: { property: 'strokePosition', value: 'outside' } },
+    );
+    const scene = new PencilScene();
+    const images = new ImageCache(() => {});
+    try {
+      scene.sync(state, images, false);
+      const world = readSceneNetwork(scene, index);
+      const path = model(imageLayer(state, index));
+      expect(path.shape.strokePosition).toBe('outside');
+      expect(world && matchesScene(path, world)).toBe(true);
+      const d = dragFirstPoint(path, { x: 20, y: 0 });
+      const edited = edit(state, { type: 'edit-path', index, d });
+      expect(imageLayer(edited, index).artwork?.shape).toMatchObject({ d, strokePosition: 'outside' });
+      expect(imageLayer(edited, index).src).toContain('stroke-width="48"');
+    } finally {
+      scene.dispose();
+      images.dispose();
+    }
+  });
+
   it('finds the points where the canvas scene draws a moved, letterboxed and transformed path', () => {
     const wave = waveLayer();
     const state = { ...empty, config: { ...empty.config, recipe: { ...empty.config.recipe, layers: [wave] } } };

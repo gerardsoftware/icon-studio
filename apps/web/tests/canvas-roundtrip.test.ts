@@ -10,6 +10,7 @@ import { expect, it } from 'vite-plus/test';
 import { DefaultPreset } from '#presets/presets';
 import { buildImportAction } from '#studio/import';
 import { moveHandle, readPathModel, writePathData } from '#studio/pencil-points';
+import type { StudioState } from '#studio/state';
 import { createStudioState, getLayers, serializeRecipe, studioReducer } from '#studio/state';
 
 async function openRecipe(content: string) {
@@ -57,17 +58,21 @@ it('keeps a point edit on a stroked path through undo, redo and saving the proje
   expect(restored?.network.vertices[0]).toMatchObject({ x: 9, y: 2 });
 });
 
-// A 24-unit path at 60% on a 240-pixel canvas should paint six pixels of stroke on every edge.
-it('renders the full centered stroke in the interactive scene, including the two outside edges', async () => {
-  const state = await openRecipe(original);
+async function renderPreview(state: StudioState, size: number) {
   const checked = await checkRecipe(state);
   if (!checked.ok) {
     throw new Error(checked.message);
   }
-  const size = 240;
   const variant = deriveRenderVariant(checked.resolved, { size, enclosure: 'transparent', design: 'default' });
   const render = createPreviewRenderer(createBrowserImageEngine(), DefaultRenderer);
-  const rgba = await render(variant.recipe, variant);
+  return render(variant.recipe, variant);
+}
+
+// A 24-unit path at 60% on a 240-pixel canvas should paint six pixels of stroke on every edge.
+it('renders the full centered stroke in the interactive scene, including the two outside edges', async () => {
+  const state = await openRecipe(original);
+  const size = 240;
+  const rgba = await renderPreview(state, size);
   const row = rgba.subarray(size * size * 2);
   const strokes = Array.from({ length: size }, (_, x) =>
     (row[x * 4] ?? 0) > 150 && (row[x * 4 + 3] ?? 0) > 128 ? '|' : ' ',
@@ -77,4 +82,32 @@ it('renders the full centered stroke in the interactive scene, including the two
     .split(/ +/)
     .map((span) => span.length);
   expect(strokes).toEqual([6, 6, 6, 6]);
+});
+
+it('renders a transparent hole and an independently translucent fill after saving a compound path', async () => {
+  const source = await openRecipe(
+    JSON.stringify({
+      $version: 1,
+      background: { fill: 'transparent' },
+      layers: [
+        { type: 'path', d: 'M128 128H896V896H128Z M384 384H640V640H384Z', scale: 100, effects: { glass: false } },
+      ],
+    }),
+  );
+  const evenOdd = studioReducer(source, {
+    type: 'edit-shape',
+    index: 0,
+    change: { property: 'fill-rule', value: 'evenodd' },
+  });
+  const translucent = studioReducer(evenOdd, {
+    type: 'edit-shape',
+    index: 0,
+    change: { property: 'fill-opacity', value: 50 },
+  });
+  const reopened = await openRecipe(serializeRecipe(translucent, 'wrapper'));
+  const size = 64;
+  const rgba = await renderPreview(reopened, size);
+  const alpha = (x: number) => rgba[(32 * size + x) * 4 + 3];
+  expect(alpha(16)).toBe(128);
+  expect(alpha(32)).toBe(0);
 });

@@ -108,6 +108,21 @@ For a shape that needs a gradient or clip path, Studio keeps that shape and its 
 
 If an SVG fails to render, expand markers and patterns into paths, inline complex CSS rules, and bake transform origins into the transforms. For unsupported filters, export the affected layer as a transparent PNG.
 
+### Vector Shape Controls
+
+In **Default**, select one editable path, rectangle, or ellipse. For a linked SVG, choose **Deconstruct** on the layer menu first.
+
+- Under **Dimensions**, change **W** or **H** to resize a rectangle or ellipse around its center. Set **Corner Radius** to round a rectangle.
+- Under **Fill**, select **Even-Odd** to cut holes where an even number of path contours overlap.
+- Under **Stroke**, choose **+** to add an outline. Set **Weight** in the shape’s source units. Choose **Inside**, **Center**, or **Outside** for a closed shape.
+- Open paths use a centered stroke. Under **End Points**, choose a flat, round, or square cap for both ends.
+- Open **Advanced Stroke Settings** beside **Weight** to choose a corner join or switch to **Dashed**. Set **Dash** and **Gap** in source units. For dots, use a round cap, zero dash length, and a gap larger than the weight.
+- Choose **Custom** for a repeating pattern. For example, `6, 4, 2, 4` alternates long and short dashes with equal gaps.
+
+Each paint row has its own opacity percentage and eye button. Choose **−** to remove a stroke. To edit stroke color independently, choose **Source** in the fill picker.
+
+Shape edits carry over to variants that use the same artwork. Variants can keep their own colors and stroke weights.
+
 ### Selection and Position
 
 Drag from empty canvas space to select several layers. Shift-click artwork or layer names to add or remove individual layers.

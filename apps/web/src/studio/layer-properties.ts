@@ -1,6 +1,7 @@
 // Both Default resets and Dark inheritance copy individual properties between layers.
-import { decodeDataUrl, listSvgStyles } from '@icon-studio/core/browser';
+import { listSvgStyles, replaceSvgStyle } from '@icon-studio/core/browser';
 import type { LayerSpec } from '@icon-studio/core/browser';
+import { readMarkup, writeShape } from '#studio/shape';
 import type { StudioState } from '#studio/state';
 
 function fields(value: unknown) {
@@ -57,21 +58,6 @@ function overlay<T extends object>(base: T, dark: T, keys: ReadonlySet<string>, 
   return result;
 }
 
-function svgMarkup(src: string | undefined, state: StudioState) {
-  if (!src) {
-    return;
-  }
-  if (src.startsWith('data:image/svg')) {
-    try {
-      return new TextDecoder().decode(decodeDataUrl(src));
-    } catch {
-      return;
-    }
-  }
-  const content = src.trimStart().startsWith('<') ? src : state.files.get(src);
-  return typeof content === 'string' ? content : undefined;
-}
-
 /** Apply individual SVG attributes to the current default geometry, preserving all other attributes. */
 function mergeSvg(base: string, dark: string, keys: ReadonlySet<string>) {
   const previous = listSvgStyles(dark);
@@ -81,9 +67,7 @@ function mergeSvg(base: string, dark: string, keys: ReadonlySet<string>) {
     if (!keys.has('svg.' + i) || !value || value.property !== field.property) {
       continue;
     }
-    const replacement = field.implicit ? ` ${field.property}="${value.value}"` : value.value;
-    text =
-      text.slice(0, field.start) + replacement + text.slice(field.start + (field.implicit ? 0 : field.value.length));
+    text = replaceSvgStyle(text, field, value.value);
   }
   return text;
 }
@@ -100,6 +84,16 @@ export function materialize(
   const merged = overlay(base, dark, keys);
   if (base.type === 'group' || dark.type === 'group' || merged.type === 'group') {
     return merged;
+  }
+  const shape = base.artwork?.shape;
+  const original = dark.artwork?.shape;
+  if (shape && original && shape.type === original.type && [...keys].some((key) => key.startsWith('shape.'))) {
+    const restored = overlay(shape, original, keys, 'shape.');
+    const paint =
+      restored.paint && Object.values(restored.paint).some((value) => value !== undefined)
+        ? restored.paint
+        : original.paint;
+    return writeShape(base, { ...restored, paint }, state.files) ?? base;
   }
   if (
     keys.has('fill') === false &&
@@ -119,8 +113,8 @@ export function materialize(
     };
   }
   if (!keys.has('src') && [...keys].some((key) => key.startsWith('svg.'))) {
-    const src = svgMarkup(base.src, state);
-    const other = svgMarkup(dark.src, state);
+    const src = readMarkup(base.src, state.files);
+    const other = readMarkup(dark.src, state.files);
     if (src && other) {
       return { ...merged, src: mergeSvg(src, other, keys) };
     }
@@ -135,9 +129,14 @@ export function changedProperties(state: StudioState, index: number) {
   if (!initial || !current || initial.type === 'group' || current.type === 'group') {
     return changed;
   }
+  if (initial.artwork?.shape && current.artwork?.shape) {
+    for (const key of differences(initial.artwork.shape, current.artwork.shape, 'shape.')) {
+      changed.add(key);
+    }
+  }
   if (changed.has('src')) {
-    const before = svgMarkup(initial.src, state);
-    const after = svgMarkup(current.src, state);
+    const before = readMarkup(initial.src, state.files);
+    const after = readMarkup(current.src, state.files);
     if (before && after) {
       const original = listSvgStyles(before);
       for (const [i, field] of listSvgStyles(after).entries()) {

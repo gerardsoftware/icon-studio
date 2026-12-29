@@ -264,7 +264,13 @@ describe('browser entry', () => {
 
     expect(visited.size).toBeGreaterThan(20);
     expect([...external].filter((specifier) => specifier.startsWith('node:') || specifier === 'sharp')).toEqual([]);
-    expect([...external].toSorted()).toEqual(['@open-pencil/canvaskit', 'effect', 'fflate']);
+    expect([...external].toSorted()).toEqual([
+      '@open-pencil/canvaskit',
+      '@open-pencil/scene-graph/geometry',
+      '@open-pencil/scene-graph/parse-path',
+      'effect',
+      'fflate',
+    ]);
   });
 });
 

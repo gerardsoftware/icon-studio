@@ -1,4 +1,4 @@
-import { readDrawingElements, readSvgSize } from '#recipe/svg';
+import { ensureSvgDimensions, readDrawingElements, readSvgSize } from '#recipe/svg';
 import type { XmlElement } from '#recipe/svg';
 
 /** Vector artwork ready to draw without clipping what it paints past its own edges. */
@@ -52,7 +52,14 @@ async function expandVector(svg: string): Promise<PreparedVector> {
   const unchanged = { svg, padding: 0 };
   const natural = readSvgSize(svg);
   const elements = readDrawingElements(svg);
-  if (natural.width <= 0 || natural.height <= 0 || typeof elements === 'string' || !canImportElements(elements)) {
+  if (natural.width <= 0 || natural.height <= 0 || typeof elements === 'string') {
+    return unchanged;
+  }
+  // The scene can measure a generated outline as a solid stroke even when its SVG export
+  // would lose a dash pattern or mask. Keep the original markup for those shapes.
+  const rootAttributes = new Map(elements[0]?.attributes);
+  const preserve = rootAttributes.get('data-icon-studio') === 'shape' && !rootAttributes.has('overflow');
+  if (!preserve && !canImportElements(elements)) {
     return unchanged;
   }
   if (await fitsViewport(elements)) {
@@ -72,7 +79,7 @@ async function expandVector(svg: string): Promise<PreparedVector> {
   const graph = new engine.SceneGraph();
   const pageId = graph.getPages()[0]?.id;
   const frame = pageId && engine.createSVGNodesFromImport(graph, pageId, data, { transparentFrame: true });
-  if (!pageId || !frame || !keepFillRules(engine, graph)) {
+  if (!pageId || !frame || (!preserve && !keepFillRules(engine, graph))) {
     return unchanged;
   }
   graph.updateNode(frame.id, { clipsContent: false });
@@ -80,6 +87,17 @@ async function expandVector(svg: string): Promise<PreparedVector> {
   const padding = measurePadding(engine.exportBounds(graph, [frame.id]), frame);
   if (!Number.isFinite(padding) || padding === 0) {
     return unchanged;
+  }
+
+  const grow = 1 + 2 * padding;
+  if (preserve) {
+    const width = natural.width * grow;
+    const height = natural.height * grow;
+    const source = ensureSvgDimensions(svg).replace('<svg', '<svg overflow="visible"');
+    return {
+      svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${-natural.width * padding} ${-natural.height * padding} ${width} ${height}">${source}</svg>`,
+      padding,
+    };
   }
 
   // Grow the frame around its layers so the export's bounds are exactly the padded box.
@@ -95,7 +113,6 @@ async function expandVector(svg: string): Promise<PreparedVector> {
   if (exported === null || root === null) {
     return unchanged;
   }
-  const grow = 1 + 2 * padding;
   const open =
     `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" ` +
     `width="${format(natural.width * grow)}" height="${format(natural.height * grow)}" ` +

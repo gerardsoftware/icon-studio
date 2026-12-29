@@ -988,6 +988,10 @@
           "type": "string",
           "enum": ["miter", "round", "bevel"]
         },
+        "stroke-dasharray": {
+          "type": "string",
+          "pattern": "^(?:none|(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[Ee][+-]?\\d+)?(?:(?:\\s*,\\s*|\\s+)(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[Ee][+-]?\\d+)?)*)$"
+        },
         "stroke-miterlimit": {
           "type": "string",
           "pattern": "^(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[Ee][+-]?\\d+)?(?:px|%)?$"
@@ -1542,6 +1546,10 @@
             "paint": {
               "$ref": "#/$defs/ShapePaint"
             },
+            "strokePosition": {
+              "type": "string",
+              "enum": ["inside", "center", "outside"]
+            },
             "center": {
               "type": "array",
               "prefixItems": [
@@ -1772,6 +1780,10 @@
             "paint": {
               "$ref": "#/$defs/ShapePaint"
             },
+            "strokePosition": {
+              "type": "string",
+              "enum": ["inside", "center", "outside"]
+            },
             "center": {
               "type": "array",
               "prefixItems": [
@@ -1990,6 +2002,10 @@
             },
             "paint": {
               "$ref": "#/$defs/ShapePaint"
+            },
+            "strokePosition": {
+              "type": "string",
+              "enum": ["inside", "center", "outside"]
             },
             "d": {
               "type": "string",
@@ -2366,6 +2382,10 @@
                 "paint": {
                   "$ref": "#/$defs/ShapePaint"
                 },
+                "strokePosition": {
+                  "type": "string",
+                  "enum": ["inside", "center", "outside"]
+                },
                 "center": {
                   "type": "array",
                   "prefixItems": [
@@ -2494,6 +2514,10 @@
                 "paint": {
                   "$ref": "#/$defs/ShapePaint"
                 },
+                "strokePosition": {
+                  "type": "string",
+                  "enum": ["inside", "center", "outside"]
+                },
                 "center": {
                   "type": "array",
                   "prefixItems": [
@@ -2610,6 +2634,10 @@
                 },
                 "paint": {
                   "$ref": "#/$defs/ShapePaint"
+                },
+                "strokePosition": {
+                  "type": "string",
+                  "enum": ["inside", "center", "outside"]
                 },
                 "d": {
                   "type": "string",

@@ -1,4 +1,10 @@
-import { canonicalColor, backgroundAlpha, getBackgroundColors, listSvgStyles } from '@icon-studio/core/browser';
+import {
+  canonicalColor,
+  backgroundAlpha,
+  getBackgroundColors,
+  listSvgStyles,
+  replaceSvgStyle,
+} from '@icon-studio/core/browser';
 import type { IconConfigV1, ImageLayerSpec, NativeRecipe } from '@icon-studio/core/browser';
 import { formatColor, parseColor } from '@ui-sdk/core/color';
 
@@ -46,7 +52,7 @@ function updateSvg(svg: string, index: number, value: string | number) {
     if (field.property !== 'stroke-width' || !Number.isFinite(value) || value < 0) {
       return svg;
     }
-    replacement = String(value) + (field.value.endsWith('px') ? 'px' : '');
+    replacement = String(value) + (field.value.match(/(?:px|%)$/u)?.[0] ?? '');
   } else {
     if (
       field.property === 'stroke-width' ||
@@ -56,10 +62,7 @@ function updateSvg(svg: string, index: number, value: string | number) {
     }
     replacement = canonicalColor(value);
   }
-  if (field.implicit) {
-    return svg.slice(0, field.start) + ` ${field.property}="${replacement}"` + svg.slice(field.start);
-  }
-  return svg.slice(0, field.start) + replacement + svg.slice(field.start + field.value.length);
+  return replaceSvgStyle(svg, field, replacement);
 }
 
 /** Edit the literal color too, so the exported native recipe needs no knowledge of variables. */

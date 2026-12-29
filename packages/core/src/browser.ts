@@ -54,6 +54,7 @@ export {
   getPlateColors,
   getSquirclePath,
   listSvgStyles,
+  replaceSvgStyle,
   synthesizeBackgroundSvg,
   validateSvg,
 } from './recipe/svg.ts';

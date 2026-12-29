@@ -3,7 +3,6 @@
 // core renderer's math, so the canvas can show and drag points where the scene draws them.
 
 import type { ImageLayerSpec, LayerSpec, Shape } from '@icon-studio/core/browser';
-import { decodeDataUrl, listSvgStyles, shapeSvg } from '@icon-studio/core/browser';
 import { regenerateFillGeometry } from '@open-pencil/core/vector';
 import type { SceneNode, VectorNetwork, WindingRule } from '@open-pencil/scene-graph';
 import { getWorldMatrix } from '@open-pencil/scene-graph/coordinate';
@@ -14,6 +13,7 @@ import { parseSVGPathData } from '@open-pencil/scene-graph/parse-path';
 import type { Vector } from '@open-pencil/scene-graph/primitives';
 import { transformVectorNetwork, vectorNetworkToSVGPaths } from '@open-pencil/scene-graph/vector-network';
 import { CanvasPoints, getNaturalScale } from '#studio/canvas-geometry';
+import { readEditableShape, writeShape } from '#studio/shape';
 import type { PencilScene } from '#studio/pencil-scene';
 import type { FileContent, StudioState } from '#studio/state';
 
@@ -75,9 +75,8 @@ export function readPathModel(
   if (!layer || layer.type === 'group') {
     return undefined;
   }
-  const shape = readPathShape(layer);
-  const markup = readMarkup(layer.src, files);
-  if (!shape || markup === undefined || restyle(shapeSvg(shape), markup) !== markup) {
+  const shape = readEditableShape(layer, files);
+  if (shape?.type !== 'path') {
     return undefined;
   }
   const placement = getPlacement(layer, shape);
@@ -133,14 +132,11 @@ export function editPathLayer(
   d: string,
   files: ReadonlyMap<string, FileContent>,
 ): ImageLayerSpec | undefined {
-  const shape = readPathShape(layer);
-  const markup = readMarkup(layer.src, files);
-  if (!shape || markup === undefined || !PathData.test(d) || restyle(shapeSvg(shape), markup) !== markup) {
+  const shape = readEditableShape(layer, files);
+  if (shape?.type !== 'path' || !PathData.test(d)) {
     return undefined;
   }
-  const next = { ...shape, d };
-  const src = restyle(shapeSvg(next), markup);
-  return src === undefined ? undefined : { ...layer, artwork: { ...layer.artwork, shape: next }, src };
+  return writeShape(layer, { ...shape, d }, files);
 }
 
 /** The network with one handle moved by `delta`, given in the path's coordinates. */
@@ -348,60 +344,6 @@ function transformStep(name: string, values: ReadonlyArray<number>): Mat3 | unde
     default:
       return undefined;
   }
-}
-
-/**
- * `base` with the indexed style values of `styled`, as the document stores a layer's color and stroke edits.
- * `undefined` when the two do not list the same styles.
- */
-export function restyle(base: string, styled: string | undefined): string | undefined {
-  if (styled === undefined) {
-    return undefined;
-  }
-  const fields = listSvgStyles(base);
-  const values = listSvgStyles(styled);
-  if (fields.length !== values.length) {
-    return undefined;
-  }
-  let text = base;
-  for (const [i, field] of [...fields.entries()].toReversed()) {
-    const value = values[i];
-    if (!value || value.property !== field.property) {
-      return undefined;
-    }
-    if (value.value === field.value && !field.implicit) {
-      continue;
-    }
-    const replacement = field.implicit ? ` ${field.property}="${value.value}"` : value.value;
-    text =
-      text.slice(0, field.start) + replacement + text.slice(field.start + (field.implicit ? 0 : field.value.length));
-  }
-  return text;
-}
-
-/** The SVG markup of a layer's `src`: inline, a data URL or a project file. */
-function readMarkup(src: string | undefined, files: ReadonlyMap<string, FileContent>) {
-  if (!src) {
-    return undefined;
-  }
-  if (src.startsWith('data:image/svg')) {
-    try {
-      return new TextDecoder().decode(decodeDataUrl(src));
-    } catch {
-      return undefined;
-    }
-  }
-  const content = src.trimStart().startsWith('<') ? src : files.get(src);
-  return typeof content === 'string' ? content : undefined;
-}
-
-function readPathShape(layer: ImageLayerSpec): PathShape | undefined {
-  const art = layer.artwork;
-  // A source, element or asset key links the layer to artwork it does not own.
-  if (!art?.shape || art.source !== undefined || art.element !== undefined || art.key !== undefined) {
-    return undefined;
-  }
-  return art.shape.type === 'path' ? art.shape : undefined;
 }
 
 function isLockedLayer(state: StudioState, index: number) {

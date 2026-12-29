@@ -52,7 +52,9 @@ interface NumericProps {
 }
 
 /** The label is a horizontal scrub handle. The input supports typing, arrows and Shift for ten steps. */
-export function NumericField(props: NumericProps & { readonly compact?: boolean; readonly slider?: boolean }) {
+export function NumericField(
+  props: NumericProps & { readonly compact?: boolean; readonly slider?: boolean; readonly icon?: ReactNode },
+) {
   const commit = useContext(SliderCommitContext);
   const step = props.step ?? 1;
   function finish(value: number | null) {
@@ -73,7 +75,7 @@ export function NumericField(props: NumericProps & { readonly compact?: boolean;
       step={step}
       largeStep={step * 10}
       disabled={props.disabled === true}
-      format={{ maximumFractionDigits: 2, useGrouping: false }}
+      format={{ maximumFractionDigits: step < 0.01 ? 6 : 2, useGrouping: false }}
       onValueChange={(value) => {
         if (value !== null) {
           props.onChange(value);
@@ -81,15 +83,17 @@ export function NumericField(props: NumericProps & { readonly compact?: boolean;
       }}
       onValueCommit={finish}
     >
-      <NumberInputScrubArea
-        className={cn(
-          'cursor-ew-resize touch-none select-none',
-          props.compact ? 'py-2 pr-1 text-xs text-muted-foreground' : [fieldLabel, 'w-25 shrink-0 py-1'],
-        )}
-        title="Drag to adjust. Hold Shift for larger steps."
-      >
-        {props.label}
-      </NumberInputScrubArea>
+      {props.label && (
+        <NumberInputScrubArea
+          className={cn(
+            'cursor-ew-resize touch-none select-none',
+            props.compact ? 'py-2 pr-1 text-xs text-muted-foreground' : [fieldLabel, 'w-25 shrink-0 py-1'],
+          )}
+          title="Drag to adjust. Hold Shift for larger steps."
+        >
+          {props.icon ?? props.label}
+        </NumberInputScrubArea>
+      )}
       <NumberInputScrubAreaCursor>
         <MoveHorizontalIcon className="size-4" aria-hidden="true" />
       </NumberInputScrubAreaCursor>
@@ -285,6 +289,7 @@ export function Section(props: {
 }
 
 export function ColorField(props: {
+  readonly compact?: boolean;
   readonly labelNode?: ReactNode;
   readonly palette?: ReactNode;
   readonly action?: ReactNode;
@@ -299,12 +304,22 @@ export function ColorField(props: {
   const hex = parsed ? formatColor(parsed, 'hex').toUpperCase() : props.value;
 
   return (
-    <div className={cn(labeledRow, props.action && 'grid-cols-[6.25rem_minmax(0,1fr)_auto] gap-1.5')}>
-      {props.labelNode ?? <span className={fieldLabel}>{props.label}</span>}
+    <div
+      className={cn(
+        props.compact ? 'grid min-w-0' : labeledRow,
+        props.action && 'grid-cols-[6.25rem_minmax(0,1fr)_auto] gap-1.5',
+      )}
+    >
+      {!props.compact && (props.labelNode ?? <span className={fieldLabel}>{props.label}</span>)}
       <Popover>
         <PopoverTrigger
           aria-label={props.label === 'Color' ? 'Choose Color' : `Choose ${props.label} Color`}
-          render={<Button variant="outline" className="min-w-0 justify-start gap-2" />}
+          render={
+            <Button
+              variant="outline"
+              className={cn('min-w-0 justify-start gap-2', props.compact && 'h-8 rounded-md bg-control px-2')}
+            />
+          }
         >
           <span className={cn('size-4 shrink-0 overflow-hidden rounded-sm border', Checkerboard)}>
             <span className="block size-full" style={{ background: hex }} />

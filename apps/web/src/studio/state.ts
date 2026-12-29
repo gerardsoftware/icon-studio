@@ -50,6 +50,8 @@ import { editColors, forkBackgroundBindings, trackBindings } from '#studio/color
 import type { ColorAction } from '#studio/colors';
 import type { SnapGuide } from '#studio/canvas-geometry';
 import { emptyHistory, recordHistory, redoHistory, undoHistory } from '#studio/history';
+import { changeShape, readEditableShape, writeShape } from '#studio/shape';
+import type { ShapeChange } from '#studio/shape';
 import { editPathLayer } from '#studio/pencil-points';
 import type { EditPathAction } from '#studio/pencil-points';
 import type { History } from '#studio/history';
@@ -165,6 +167,7 @@ type EditorAction =
 
 export type StudioAction =
   | EditPathAction
+  | { readonly type: 'edit-shape'; readonly index: number; readonly change: ShapeChange }
   | EditorAction
   | StyleEdit
   | RangeStyle
@@ -758,6 +761,18 @@ function applyEdit(state: StudioState, action: EditAction): StudioState {
         name,
       );
     }
+    case 'edit-shape': {
+      const layer = getLayers(state)[action.index];
+      if (state.design !== 'default' || !isImageLayer(layer)) {
+        return state;
+      }
+      const shape = readEditableShape(layer, state.files);
+      if (!shape) {
+        return state;
+      }
+      const edited = writeShape(layer, changeShape(shape, action.change), state.files);
+      return edited && edited.src !== layer.src ? updateImageLayer(state, action.index, () => edited) : state;
+    }
     case 'edit-path': {
       const layer = getLayers(state)[action.index];
       if (state.design !== 'default' || !layer || layer.type === 'group') {
@@ -853,6 +868,10 @@ function getMergeKey(action: EditAction): string | null {
     case 'set-color': {
       return action.variable === undefined ? JSON.stringify(action.target) : null;
     }
+    case 'edit-shape':
+      return typeof action.change.value === 'number' || action.change.property === 'stroke-dasharray'
+        ? `shape:${action.index}:${action.change.property}`
+        : null;
     case 'set-stroke-width': {
       return `width:${action.layer}:${action.index}`;
     }
