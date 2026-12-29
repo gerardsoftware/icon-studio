@@ -280,3 +280,5 @@ If raster artwork prevents SVG export, hide the raster layers in a separate vari
 4. On the site, use the browser’s install action.
 
 The production build caches the editor after the first successful load. The development server skips offline caching.
+
+When **Update Available** appears, save your changes and choose **Reload and Update**. To keep editing, dismiss the notice. If you have other Studio tabs open, save your work in those tabs and close them before updating.
