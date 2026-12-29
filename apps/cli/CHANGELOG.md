@@ -1,5 +1,17 @@
 # icon-studio
 
+## 0.3.0
+
+### New Features
+
+- **Vector Shape Controls** — Choose inside, center, or outside strokes on closed shapes. Set the weight, opacity, caps, joins, and dash pattern in Layer Properties. Adjust path fill rules, resize rectangles and ellipses, and round rectangle corners. ([#5](https://github.com/gerardsoftware/icon-studio/pull/5))
+
+  Recipes now accept `strokePosition` on shapes and `stroke-dasharray` in their `paint` settings.
+
+### Contributors
+
+[@gerardbalaoro](https://github.com/gerardbalaoro)
+
 ## 0.2.0
 
 ### New Features
