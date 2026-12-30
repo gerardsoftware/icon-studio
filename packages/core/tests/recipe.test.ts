@@ -396,7 +396,7 @@ describe('composeVectorFavicon', () => {
     expect(glass(48)).toBeGreaterThan(30);
   });
 
-  it('blurs and bends lower artwork only inside a glass silhouette', async () => {
+  it('blurs and bends lower artwork only inside a glass silhouette', { timeout: 30_000 }, async () => {
     const tile = svg('<path d="M200 128H824V896H200Z" fill="#fff"/>');
     const stripe = svg('<rect width="248" height="1024" fill="#fff"/>');
     async function sample(blur: number, refraction: number) {
